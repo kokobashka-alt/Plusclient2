@@ -128,6 +128,7 @@ import wtf.onetap.module.render.BlockESP;
 import wtf.onetap.module.render.BlockOutline;
 import wtf.onetap.module.render.ChunkAnimator;
 import wtf.onetap.module.render.ClickGUI;
+import wtf.onetap.module.render.TalismanSkins;
 import wtf.onetap.module.render.Crosshair;
 import wtf.onetap.module.render.DamageNumbers;
 import wtf.onetap.module.render.Dro4ka;
@@ -225,6 +226,7 @@ public class ModuleManager {
          new Timer(),
          new GuiMove(),
          new ClickGUI(),
+         new TalismanSkins(),
          new FullBright(),
          new NoSlow(),
          new DiscordRPC(),
