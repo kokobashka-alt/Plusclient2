@@ -1,0 +1,30 @@
+
+name: Create Wings Folder
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  create-folder:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create wings folder
+        run: |
+          mkdir -p src/main/resources/assets/onetap/textures/wings
+          touch src/main/resources/assets/onetap/textures/wings/.gitkeep
+
+      - name: Commit folder
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src/main/resources/assets/onetap/textures/wings/.gitkeep
+          git commit -m "Create wings folder" || echo "Folder already exists"
+          git push
+          
