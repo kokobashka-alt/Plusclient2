@@ -102,6 +102,7 @@ import wtf.onetap.util.ChatUtil;
 import wtf.onetap.util.KeyNames;
 import wtf.onetap.util.MinecraftAccess;
 import wtf.onetap.util.MouseUtil;
+import wtf.onetap.render.PlusClientLogo;
 
 @ModuleInformation(name = "HUD", description = "Интерфейс этого прекрасного чита", category = Category.RENDER)
 public class HUD extends Module {
@@ -888,9 +889,7 @@ public class HUD extends Module {
       float floatValue31 = floatValue30;
       float floatValue32 = floatValue4 + (floatValue6 - floatValue12) / 2.0F;
       Draw2D.m_8(floatValue31 + 0.5F, floatValue32 + 1.0F, floatValue12 - 1.0F, floatValue12 - 2.0F, 4.0F, 0.5F, value6, value7);
-      float floatValue33 = Draw2D.getCenteredY("\ue900", Fonts.SUPPLIER6, floatValue13, floatValue32, floatValue12);
-      float floatValue34 = Draw2D.getCenteredX("\ue900", Fonts.SUPPLIER6, floatValue13, floatValue31, floatValue12);
-      Draw2D.drawTextWithShadow("\ue900", Fonts.SUPPLIER6, floatValue34, floatValue33, ColorUtil.rgba(255, 255, 255, 255), floatValue13);
+      PlusClientLogo.draw(floatValue31 + floatValue12 / 2.0F - floatValue13 / 2.0F, floatValue32 + floatValue12 / 2.0F - floatValue13 / 2.0F, floatValue13, ColorUtil.rgba(255, 255, 255, 255));
       floatValue30 += floatValue12 + floatValue9;
       float floatValue35 = (float)(System.currentTimeMillis() % 4000L) / 4000.0F;
       Draw2D.m_9("PlusClient", Fonts.SUPPLIER18, floatValue30, floatValue14, value6, value7, floatValue7, floatValue35);
