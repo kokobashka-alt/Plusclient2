@@ -2,11 +2,13 @@ package wtf.onetap.module.render;
 
 import wtf.onetap.annotation.ModuleInformation;
 import wtf.onetap.gui.ClickGuiScreen;
+import wtf.onetap.gui.PlusClientGui;
 import wtf.onetap.module.Category;
 import wtf.onetap.module.Module;
 import wtf.onetap.render.ColorUtil;
 import wtf.onetap.render.Draw2D;
 import wtf.onetap.render.Render2D;
+import wtf.onetap.setting.BooleanSetting;
 import wtf.onetap.setting.FloatSetting;
 
 @ModuleInformation(name = "ClickGUI", description = "Графический интерфейс", category = Category.RENDER, key = 344)
@@ -14,6 +16,7 @@ public class ClickGUI extends Module {
    private static ClickGUI clickGUI;
    private final FloatSetting glow = new FloatSetting("Свечение", 1.0F, 0.0F, 1.5F, 0.05F).build();
    private final FloatSetting screenDim = new FloatSetting("Затемнение экрана", 0.35F, 0.0F, 1.0F, 0.05F).build();
+   private final BooleanSetting plusClientStyle = new BooleanSetting("Стиль PlusClient", false).build();
    private static String text;
 
    public ClickGUI() {
@@ -59,12 +62,17 @@ public class ClickGUI extends Module {
 
    @Override
    public void onEnable() {
-      ClickGuiScreen.open();
+      if ((Boolean)this.plusClientStyle.getValue()) {
+         PlusClientGui.open();
+      } else {
+         ClickGuiScreen.open();
+      }
    }
 
    @Override
    public void onDisable() {
       ClickGuiScreen.close();
+      PlusClientGui.close();
    }
 
    public static void m_9_void(String text2) {
