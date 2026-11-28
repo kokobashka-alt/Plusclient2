@@ -12,6 +12,7 @@ import wtf.onetap.render.ColorUtil;
 import wtf.onetap.render.Draw2D;
 import wtf.onetap.render.Fonts;
 import wtf.onetap.setting.ColorSetting;
+import wtf.onetap.render.PlusClientLogo;
 
 /**
  * Nursultan watermark: a first row with the client name and the nickname, fps and time; a second row with
@@ -47,8 +48,7 @@ final class NursultanWatermark extends NursultanElement {
       float logoBox = 17.0F * scale + 10.0F * scale + Draw2D.getTextWidth(BRAND, Fonts.SUPPLIER14, font);
       float startX = x;
       Draw2D.roundedRect(x, y, logoBox, height, radius, PANEL);
-      float logoY = Draw2D.getTextBaseline(Fonts.SUPPLIER6, 15.0F * scale, y, height);
-      Draw2D.drawStyledText("\ue900", Fonts.SUPPLIER6, x + 4.2F * scale, logoY, pulsing, 15.0F * scale);
+      PlusClientLogo.draw(x + 4.2F * scale, y + (height - 15.0F * scale) / 2.0F, 15.0F * scale, pulsing);
       Draw2D.roundedRect(x + 18.0F * scale, y + 3.5F * scale, 0.5F * scale, height - 7.0F * scale, 0.2F * scale, SEPARATOR);
       float cx = x + 22.0F * scale;
       float textY = Draw2D.getTextBaseline(Fonts.SUPPLIER14, font, y, height);
