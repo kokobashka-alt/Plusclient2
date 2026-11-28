@@ -13,6 +13,7 @@ import wtf.onetap.render.ColorUtil;
 import wtf.onetap.render.Draw2D;
 import wtf.onetap.render.Fonts;
 import wtf.onetap.util.KeyNames;
+import wtf.onetap.render.PlusClientLogo;
 
 public class ServerEditScreen {
    private final Animation animation;
@@ -568,14 +569,7 @@ public class ServerEditScreen {
          ColorUtil.withAlpha(ColorUtil.secondaryColor(), (int)(255.0F * floatValue3))
       );
       float floatValue7 = 30.0F;
-      Draw2D.drawTextWithShadow(
-         "\ue900",
-         Fonts.SUPPLIER6,
-         Draw2D.getCenteredX("\ue900", Fonts.SUPPLIER6, floatValue7, floatValue5, floatValue4),
-         Draw2D.getCenteredY("\ue900", Fonts.SUPPLIER6, floatValue7, floatValue6, floatValue4),
-         ColorUtil.rgba(255, 255, 255, (int)(255.0F * floatValue3)),
-         floatValue7
-      );
+      PlusClientLogo.draw(floatValue5 + floatValue4 / 2.0F - floatValue7 / 2.0F, floatValue6 + floatValue4 / 2.0F - floatValue7 / 2.0F, floatValue7, ColorUtil.rgba(255, 255, 255, (int)(255.0F * floatValue3)));
       float floatValue8 = (float)(System.currentTimeMillis() % 4000L) / 4000.0F;
       Draw2D.m_9(
          this.getTitle(),

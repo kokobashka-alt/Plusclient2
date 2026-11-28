@@ -81,6 +81,7 @@ import wtf.onetap.render.TextRenderer;
 import wtf.onetap.util.ChatBadges;
 import wtf.onetap.util.KeyNames;
 import wtf.onetap.util.NickGenerator;
+import wtf.onetap.render.PlusClientLogo;
 
 public class TitleScreenRenderer {
    private static final Identifier[] IDENTIFIER_ARRAY = new Identifier[]{
@@ -769,9 +770,7 @@ public class TitleScreenRenderer {
          ColorUtil.withAlpha(ColorUtil.secondaryColor(), (int)(255.0F * floatValue4))
       );
       float floatValue8 = 30.0F;
-      float floatValue9 = Draw2D.getCenteredY("\ue900", Fonts.SUPPLIER6, floatValue8, floatValue7, floatValue5);
-      float floatValue10 = Draw2D.getCenteredX("\ue900", Fonts.SUPPLIER6, floatValue8, floatValue6, floatValue5);
-      Draw2D.drawTextWithShadow("\ue900", Fonts.SUPPLIER6, floatValue10, floatValue9, ColorUtil.rgba(255, 255, 255, (int)(255.0F * floatValue4)), floatValue8);
+      PlusClientLogo.draw(floatValue6 + floatValue5 / 2.0F - floatValue8 / 2.0F, floatValue7 + floatValue5 / 2.0F - floatValue8 / 2.0F, floatValue8, ColorUtil.rgba(255, 255, 255, (int)(255.0F * floatValue4)));
       String text6 = this.mainMenu.getC7() == ServerEntry.ModeKind.SERVERS ? "\uf0ac" : "\uf57d";
       float floatValue11 = floatValue6 + floatValue5 + 10.0F;
       float floatValue12 = Draw2D.getTextBaseline(Fonts.SUPPLIER18, 16.0F, c1.m_0s(), c1.m_0k());
@@ -969,13 +968,11 @@ public class TitleScreenRenderer {
          ColorUtil.withAlpha(ColorUtil.secondaryColor(), (int)(255.0F * floatValue6))
       );
       float floatValue10 = 30.0F;
-      float floatValue11 = Draw2D.getCenteredY("\ue900", Fonts.SUPPLIER6, floatValue10, floatValue9, floatValue7);
-      float floatValue12 = Draw2D.getCenteredX("\ue900", Fonts.SUPPLIER6, floatValue10, floatValue8, floatValue7);
-      Draw2D.drawTextWithShadow("\ue900", Fonts.SUPPLIER6, floatValue12, floatValue11, ColorUtil.rgba(255, 255, 255, (int)(255.0F * floatValue6)), floatValue10);
+      PlusClientLogo.draw(floatValue8 + floatValue7 / 2.0F - floatValue10 / 2.0F, floatValue9 + floatValue7 / 2.0F - floatValue10 / 2.0F, floatValue10, ColorUtil.rgba(255, 255, 255, (int)(255.0F * floatValue6)));
       float floatValue13 = floatValue8 + floatValue7 + 8.0F;
       float floatValue14 = Draw2D.getTextBaseline(Fonts.SUPPLIER18, 16.0F, floatValue5, 32.0F);
       float floatValue15 = (float)(System.currentTimeMillis() % 4000L) / 4000.0F;
-      Draw2D.m_9("Moonward", Fonts.SUPPLIER18, floatValue13, floatValue14, ColorUtil.withAlpha(ColorUtil.primaryColor(), (int)(255.0F * floatValue6)), ColorUtil.withAlpha(ColorUtil.secondaryColor(), (int)(255.0F * floatValue6)), 16.0F, floatValue15);
+      Draw2D.m_9("PlusClient", Fonts.SUPPLIER18, floatValue13, floatValue14, ColorUtil.withAlpha(ColorUtil.primaryColor(), (int)(255.0F * floatValue6)), ColorUtil.withAlpha(ColorUtil.secondaryColor(), (int)(255.0F * floatValue6)), 16.0F, floatValue15);
    }
 
    private void m_7(float floatValue4, float floatValue5, int value4, float floatValue6, float floatValue7) {

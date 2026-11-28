@@ -32,6 +32,7 @@ import wtf.onetap.render.Draw2D;
 import wtf.onetap.render.Fonts;
 import wtf.onetap.render.Render2D;
 import wtf.onetap.render.ThemeManager;
+import wtf.onetap.render.PlusClientLogo;
 
 public class ClickGuiScreen {
    private static ClickGuiScreen clickGuiScreen;
@@ -816,13 +817,11 @@ public class ClickGuiScreen {
       float floatValue24 = (38.0F - floatValue22) / 2.0F;
       Draw2D.m_8(floatValue23 + 0.5F, floatValue24 + 1.0F, floatValue22 - 1.0F, floatValue22 - 2.0F, 6.0F, 0.5F, ColorUtil.withAlpha(value5, value7), ColorUtil.withAlpha(value6, value7));
       float floatValue25 = 30.0F;
-      float floatValue26 = Draw2D.getCenteredY("\ue900", Fonts.SUPPLIER6, floatValue25, floatValue24, floatValue22);
-      float floatValue27 = Draw2D.getCenteredX("\ue900", Fonts.SUPPLIER6, floatValue25, floatValue23, floatValue22);
-      Draw2D.drawTextWithShadow("\ue900", Fonts.SUPPLIER6, floatValue27, floatValue26, ColorUtil.rgba(255, 255, 255, value7), floatValue25);
+      PlusClientLogo.draw(floatValue23 + floatValue22 / 2.0F - floatValue25 / 2.0F, floatValue24 + floatValue22 / 2.0F - floatValue25 / 2.0F, floatValue25, ColorUtil.rgba(255, 255, 255, value7));
       float floatValue28 = floatValue23 + floatValue22 + 8.0F;
       float floatValue29 = Draw2D.getTextBaseline(Fonts.SUPPLIER18, 16.0F, 0.0F, 38.0F);
       float floatValue30 = (float)(System.currentTimeMillis() % 4000L) / 4000.0F;
-      Draw2D.m_9("Moonward", Fonts.SUPPLIER18, floatValue28, floatValue29, ColorUtil.withAlpha(value5, value7), ColorUtil.withAlpha(value6, value7), 16.0F, floatValue30);
+      Draw2D.m_9("PlusClient", Fonts.SUPPLIER18, floatValue28, floatValue29, ColorUtil.withAlpha(value5, value7), ColorUtil.withAlpha(value6, value7), 16.0F, floatValue30);
       float floatValue31 = 144.0F;
       float floatValue32 = (this.floatValue19 - 8.0F - floatValue31 - 6.0F) / 2.0F;
       this.searchBox.m_5(floatValue31 + floatValue32 + 6.0F, floatValue32, 38.0F, floatValue21);
