@@ -17,6 +17,7 @@ import wtf.onetap.animation.Animation;
 import wtf.onetap.animation.Easing;
 import wtf.onetap.event.Render2DEvent;
 import wtf.onetap.module.combat.KillAura;
+import wtf.onetap.module.misc.ScoreboardHealth;
 import wtf.onetap.module.render.NameProtect;
 import wtf.onetap.render.ColorUtil;
 import wtf.onetap.render.Draw2D;
@@ -88,7 +89,9 @@ final class NursultanTargetPanel extends NursultanElement {
       float head = 30.0F * scale;
       float headX = x + 3.0F * scale;
       float headY = y + (height - head) / 2.0F;
-      float health = entity.getHealth();
+      ScoreboardHealth scoreboardHealth = Onetap.MODULE_MANAGER.get(ScoreboardHealth.class);
+      boolean useScoreboardHp = entity instanceof Player && scoreboardHealth != null && scoreboardHealth.isEnabled();
+      float health = useScoreboardHp ? scoreboardHealth.m_0_float(entity) : entity.getHealth();
 
       if (this.lastHealth == -1.0F || this.lastTarget != entity) {
          this.lastHealth = health;
@@ -145,7 +148,7 @@ final class NursultanTargetPanel extends NursultanElement {
                ColorUtil.withAlpha(GOLD, alpha), 6.5F * scale);
       }
 
-      this.drawHealthBar(entity, textX, y + 25.0F * scale, width - 42.0F * scale, 7.0F * scale, scale, anim, currentHp, alpha);
+      this.drawHealthBar(entity, textX, y + 25.0F * scale, width - 42.0F * scale, 7.0F * scale, scale, anim, currentHp, useScoreboardHp, alpha);
 
       if (this.armorFade.get() > 0.05F) {
          this.drawArmor(event, entity, x + width, y, scale, this.armorFade.get());
@@ -155,8 +158,9 @@ final class NursultanTargetPanel extends NursultanElement {
    }
 
    private void drawHealthBar(LivingEntity entity, float barX, float barY, float barWidth, float barHeight, float scale,
-         float anim, float currentHp, int alpha) {
-      float maxHealth = entity.getMaxHealth();
+         float anim, float currentHp, boolean useScoreboardHp, int alpha) {
+      float rawMaxHealth = Math.max(entity.getMaxHealth(), 1.0F);
+      float maxHealth = useScoreboardHp ? Math.min(rawMaxHealth, 20.0F) : rawMaxHealth;
       float percent = Mth.clamp(currentHp / maxHealth, 0.0F, 1.0F);
 
       this.hpBar.update(barWidth * percent);
