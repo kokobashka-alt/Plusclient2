@@ -1,0 +1,12 @@
+{
+  "model": {
+    "type": "minecraft:model",
+    "model": "onetap:item/nova_crystal_sword",
+    "tints": [
+      {
+        "type": "minecraft:constant",
+        "value": 16768491
+      }
+    ]
+  }
+}

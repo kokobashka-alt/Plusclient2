@@ -1,0 +1,12 @@
+{
+  "model": {
+    "type": "minecraft:model",
+    "model": "onetap:item/nova_energy_saber",
+    "tints": [
+      {
+        "type": "minecraft:constant",
+        "value": 15073246
+      }
+    ]
+  }
+}

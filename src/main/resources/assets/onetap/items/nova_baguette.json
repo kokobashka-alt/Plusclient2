@@ -1,0 +1,12 @@
+{
+  "model": {
+    "type": "minecraft:model",
+    "model": "onetap:item/nova_baguette",
+    "tints": [
+      {
+        "type": "minecraft:constant",
+        "value": 15129087
+      }
+    ]
+  }
+}

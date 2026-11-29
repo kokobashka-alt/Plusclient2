@@ -1,0 +1,12 @@
+{
+  "model": {
+    "type": "minecraft:model",
+    "model": "onetap:item/nova_witch_broom",
+    "tints": [
+      {
+        "type": "minecraft:constant",
+        "value": 14218751
+      }
+    ]
+  }
+}

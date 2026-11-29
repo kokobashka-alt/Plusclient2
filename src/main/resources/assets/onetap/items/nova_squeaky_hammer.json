@@ -1,0 +1,12 @@
+{
+  "model": {
+    "type": "minecraft:model",
+    "model": "onetap:item/nova_squeaky_hammer",
+    "tints": [
+      {
+        "type": "minecraft:constant",
+        "value": 16770771
+      }
+    ]
+  }
+}
