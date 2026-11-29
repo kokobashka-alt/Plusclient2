@@ -6,8 +6,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import wtf.onetap.annotation.EraseAfterRun;
+import wtf.onetap.module.combat.AimAssist;
 import wtf.onetap.module.combat.AntiBot;
 import wtf.onetap.module.combat.AntiThorns;
+import wtf.onetap.module.combat.AntiTotemExploit;
 import wtf.onetap.module.combat.AutoAnchor;
 import wtf.onetap.module.combat.AutoCart;
 import wtf.onetap.module.combat.AutoEXP;
@@ -29,6 +31,7 @@ import wtf.onetap.module.combat.PacketCriticals;
 import wtf.onetap.module.combat.ProjectHelper;
 import wtf.onetap.module.combat.SyncTPS;
 import wtf.onetap.module.combat.TargetPearl;
+import wtf.onetap.module.combat.TriggerBot;
 import wtf.onetap.module.misc.AhHelper;
 import wtf.onetap.module.misc.Assistent;
 import wtf.onetap.module.misc.AutoAuth;
@@ -128,7 +131,6 @@ import wtf.onetap.module.render.BlockESP;
 import wtf.onetap.module.render.BlockOutline;
 import wtf.onetap.module.render.ChunkAnimator;
 import wtf.onetap.module.render.ClickGUI;
-import wtf.onetap.module.render.TalismanSkins;
 import wtf.onetap.module.render.Crosshair;
 import wtf.onetap.module.render.DamageNumbers;
 import wtf.onetap.module.render.Dro4ka;
@@ -162,17 +164,13 @@ import wtf.onetap.module.render.TotemAngel;
 import wtf.onetap.module.render.TotemPop;
 import wtf.onetap.module.render.Tracers;
 import wtf.onetap.module.render.Trajectories;
-import wtf.onetap.module.render.ClawdPet;
-import wtf.onetap.module.render.pet.Claude;
 import wtf.onetap.module.render.UseIndicator;
 import wtf.onetap.module.render.ViewModel;
 import wtf.onetap.module.render.WaterSplash;
 import wtf.onetap.module.render.Weather;
 import wtf.onetap.module.render.Wings;
 import wtf.onetap.module.render.Zoom;
-import wtf.onetap.module.combat.AimAssist;
-import wtf.onetap.module.combat.TriggerBot;
-import wtf.onetap.module.combat.AntiTotemExploit;
+import wtf.onetap.module.render.pet.Claude;
 
 public class ModuleManager {
    private final List<Module> modules;
@@ -227,7 +225,6 @@ public class ModuleManager {
          new Timer(),
          new GuiMove(),
          new ClickGUI(),
-         new TalismanSkins(),
          new FullBright(),
          new NoSlow(),
          new DiscordRPC(),
@@ -260,13 +257,14 @@ public class ModuleManager {
          new Tags(),
          new TargetESP(),
          new UseIndicator(),
-         new ClawdPet(),
          new Claude(),
          new WatermarkHud(),
          new CoordinatesHud(),
          new SpeedHud(),
          new TotemCounterHud(),
          new NursultanHud(),
+         new Cosmetics(),
+         new WeaponSkins(),
          new ClickPearl(),
          new AutoSwap(),
          new AutoTotem(),
