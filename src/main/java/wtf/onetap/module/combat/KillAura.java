@@ -18,9 +18,7 @@ import net.minecraft.world.entity.npc.Villager;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.AxeItem;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.Items;
 import net.minecraft.world.item.ShieldItem;
-import net.minecraft.world.item.SwordItem;
 import net.minecraft.world.phys.Vec3;
 import wtf.onetap.Onetap;
 import wtf.onetap.combat.rotation.KoprotRotation;
@@ -37,12 +35,14 @@ import wtf.onetap.module.settings.BooleanSetting;
 import wtf.onetap.module.settings.ModeSetting;
 import wtf.onetap.module.settings.MultiSelectSetting;
 import wtf.onetap.module.settings.NumberSetting;
+import wtf.onetap.util.MinecraftAccess;
 import wtf.onetap.utils.MathUtil;
 import wtf.onetap.utils.RayTraceUtil;
 import wtf.onetap.utils.math.rotation.Rotation;
-import wtf.onetap.utils.math.rotation.RotationMode;
 
 public class KillAura extends Module {
+   private static final Minecraft mc = MinecraftAccess.MINECRAFT;
+
    private final ModeSetting rotationMode = new ModeSetting("Режим ротации", "Лоу", "Лоу", "Дефолт", "Хай", "koprot");
    private final ModeSetting koprotProfile = new ModeSetting("Профиль koprot", "1 Баланс", "1 Баланс", "2 Коготь", "3 Ладонь")
          .visible(() -> this.rotationMode.is("koprot"));
@@ -112,7 +112,7 @@ public class KillAura extends Module {
    public void onDisable() {
       super.onDisable();
       if (this.currentRotation != null && mc.player != null && !this.rotationMode.is("koprot")) {
-         Onetap.ROTATION_MODES.startReturn(this.currentRotation);
+         this.currentRotation = null;
       }
       this.target = null;
       this.wasAttacking = false;
@@ -136,7 +136,6 @@ public class KillAura extends Module {
          if (foundTarget == null) {
             this.target = null;
             if (this.rotationMode.is("koprot")) {
-               // Бесшовный выход из боя внутри koprot без резкого переключения на startReturn
                this.koprotRotation.update(null);
                if (this.koprotRotation.isEngagedOrDisengaging()) {
                   this.currentRotation = new Rotation(this.koprotRotation.getYaw(), this.koprotRotation.getPitch());
@@ -150,18 +149,13 @@ public class KillAura extends Module {
             }
 
             if (this.wasAttacking && !this.isReturning && this.currentRotation != null) {
-               Onetap.ROTATION_MODES.startReturn(this.currentRotation);
                this.isReturning = true;
             }
 
             if (this.isReturning) {
-               if (!Onetap.ROTATION_MODES.isReturning()) {
-                  this.isReturning = false;
-                  this.wasAttacking = false;
-                  this.currentRotation = null;
-               } else {
-                  this.currentRotation = Onetap.ROTATION_MODES.updateReturn();
-               }
+               this.currentRotation = null;
+               this.isReturning = false;
+               this.wasAttacking = false;
             }
          } else {
             this.isReturning = false;
@@ -266,13 +260,7 @@ public class KillAura extends Module {
          this.currentRotation = new Rotation(mc.player.getYRot(), mc.player.getXRot());
       }
 
-      String modeName = this.rotationMode.getValue();
-      RotationMode mode = Onetap.ROTATION_MODES.getMode(modeName);
-      if (mode != null) {
-         this.currentRotation = mode.update(this.currentRotation, targetRot);
-      } else {
-         this.currentRotation = targetRot;
-      }
+      this.currentRotation = targetRot;
    }
 
    private Vec3 getBestHitVec(LivingEntity entity) {
