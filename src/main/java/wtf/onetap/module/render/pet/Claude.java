@@ -52,7 +52,7 @@ public final class Claude extends Module {
         if (mc.player == null) return;
         pet().tick();
         // Jump detection: leaving the ground while moving up counts as a jump.
-        boolean ground = mc.player.isOnGround();
+boolean ground = mc.player.onGround();
         if (wasOnGround && !ground && mc.player.getDeltaMovement().y > 0.2) pet().hop();
         wasOnGround = ground;
     }
