@@ -163,6 +163,7 @@ import wtf.onetap.module.render.TotemPop;
 import wtf.onetap.module.render.Tracers;
 import wtf.onetap.module.render.Trajectories;
 import wtf.onetap.module.render.ClawdPet;
+import wtf.onetap.module.render.pet.Claude;
 import wtf.onetap.module.render.UseIndicator;
 import wtf.onetap.module.render.ViewModel;
 import wtf.onetap.module.render.WaterSplash;
@@ -260,6 +261,7 @@ public class ModuleManager {
          new TargetESP(),
          new UseIndicator(),
          new ClawdPet(),
+         new Claude(),
          new WatermarkHud(),
          new CoordinatesHud(),
          new SpeedHud(),
