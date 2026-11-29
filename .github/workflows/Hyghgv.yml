@@ -1,5 +1,5 @@
 
-name: Create Pet Folder
+name: Create Model Folders
 
 on:
   workflow_dispatch:
@@ -8,23 +8,25 @@ permissions:
   contents: write
 
 jobs:
-  create-folder:
+  create-folders:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Create pet folder
+      - name: Create folders
         run: |
-          mkdir -p src/main/java/wtf/onetap/module/render/pet
-          touch src/main/java/wtf/onetap/module/render/pet/.gitkeep
+          mkdir -p src/main/resources/assets/onetap/models/item_replacer
+          mkdir -p src/main/resources/assets/onetap/models/item
+          touch src/main/resources/assets/onetap/models/item_replacer/.gitkeep
+          touch src/main/resources/assets/onetap/models/item/.gitkeep
 
-      - name: Commit folder
+      - name: Commit folders
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add src/main/java/wtf/onetap/module/render/pet/.gitkeep
-          git commit -m "Create pet folder" || echo "Folder already exists"
+          git add src/main/resources/assets/onetap/models/item_replacer src/main/resources/assets/onetap/models/item
+          git commit -m "Create model folders" || echo "Folders already exist"
           git push
           
