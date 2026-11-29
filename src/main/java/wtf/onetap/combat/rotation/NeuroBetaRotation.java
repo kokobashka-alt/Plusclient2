@@ -1,12 +1,5 @@
 package wtf.onetap.combat.rotation;
 
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.player.LocalPlayer;
-import net.minecraft.util.Mth;
-import net.minecraft.world.entity.Entity;
-import net.minecraft.world.phys.AABB;
-import net.minecraft.world.phys.Vec3;
-
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
@@ -22,20 +15,20 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ThreadLocalRandom;
 
-/**
- * Neuro (Beta) for Mojang 26.2 mappings.
- * Features:
- * - Normalized k-NN vector lookup over kinematics, target AABB & approach geometry
- * - CSV pattern recording & loading for personal PvP calibration
- * - Reaction delay buffer + sudden strafe/accel spike detection
- * - Critically damped 2nd-order spring + fatigue damping + adaptive micro-jitter
- * - Sensitivity / 0.15 step GCD soft quantization
- * - Vector-projected humanized MoveFix with deadzone & key hold cadence
- */
-public class NeuroBetaRotation {
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec2;
+import net.minecraft.world.phys.Vec3;
 
-    public static final String MODULE_NAME = "Neuro (Beta)";
-    private static final double VANILLA_MOUSE_STEP = 0.15;
+import wtf.onetap.annotation.RotationInfo;
+import wtf.onetap.util.MinecraftAccess;
+import wtf.onetap.util.Rotations;
+
+@RotationInfo(name = "Neuro (Beta)", fps = 60)
+public class NeuroBetaRotation implements MinecraftAccess, RotationMode {
 
     public record PatternSample(
             double normSpeedXz,
@@ -46,9 +39,9 @@ public class NeuroBetaRotation {
             double normYawErr,
             double normPitchErr,
             double targetAccelXz,
-            double relAimX, // [-0.45 .. 0.45] across AABB width
-            double relAimY, // [0.15 .. 0.92] across AABB height
-            double relAimZ  // [-0.45 .. 0.45] across AABB depth
+            double relAimX,
+            double relAimY,
+            double relAimZ
     ) {
         public double[] asVector() {
             return new double[]{
@@ -113,24 +106,7 @@ public class NeuroBetaRotation {
         }
     }
 
-    public record TargetSnapshot(
-            Vec3 pos,
-            Vec3 vel,
-            AABB box,
-            int tick
-    ) {}
-
-    public record RotationResult(
-            float yaw,
-            float pitch,
-            float forward,
-            float strafe,
-            Vec3 aimPoint,
-            double predictedYawDelta,
-            double predictedPitchDelta,
-            boolean strafeSpikeDetected,
-            PatternSample currentSample
-    ) {}
+    private record TargetSnapshot(Vec3 pos, Vec3 vel, AABB box, int tick) {}
 
     private static final String CSV_HEADER =
             "normSpeedXz,normSpeedY,radialApproach,lateralSpeed,normDistance,normYawErr,normPitchErr,targetAccelXz,relAimX,relAimY,relAimZ";
@@ -146,109 +122,102 @@ public class NeuroBetaRotation {
             1.8  // targetAccelXz
     };
 
+    private static final int K_NEIGHBORS = 5;
+    private static final float MAX_STEP_YAW = 22.0F;
+    private static final float MAX_STEP_PITCH = 14.0F;
+
     private final List<PatternSample> bank = new ArrayList<>();
-    private final List<PatternSample> recordedSession = new ArrayList<>();
-    private final Deque<TargetSnapshot> targetHistory = new ArrayDeque<>(20);
-    private final Deque<Double> recentYawSteps = new ArrayDeque<>(16);
+    private final List<PatternSample> recorded = new ArrayList<>();
+    private final Deque<TargetSnapshot> history = new ArrayDeque<>(20);
 
-    private final int kNeighbors;
-    private final double mouseSensitivity;
-
-    // Rotation & spring state
     private boolean initialized = false;
-    private double yaw;
-    private double pitch;
-    private double yawVel;
-    private double pitchVel;
+    private double simYaw;
+    private double simPitch;
+    private double velYaw;
+    private double velPitch;
 
-    // Hitbox offset & reaction buffer
-    private double smoothOffsetX = 0.0;
-    private double smoothOffsetY = 0.64;
-    private double smoothOffsetZ = 0.0;
-    private double laggedTargetYaw = 0.0;
-    private double laggedTargetPitch = 0.0;
+    private double offsetX = 0.0;
+    private double offsetY = 0.64;
+    private double offsetZ = 0.0;
+
+    private double laggedYaw;
+    private double laggedPitch;
     private int reactionLagTicks = 0;
 
-    // Anti-runaway yaw & fatigue
-    private double netYawAccumulation = 0.0;
-    private double fatigueLevel = 0.0;
+    private double netYawAccum = 0.0;
+    private double fatigue = 0.0;
 
-    // Humanized MoveFix state
-    private float activeForward = 0f;
-    private float activeStrafe = 0f;
-    private int moveCadenceTicks = 0;
-    private int forwardPulseCooldown = 0;
+    private float lastMoveForward = 0.0F;
+    private float lastMoveStrafe = 0.0F;
+    private int moveHoldTicks = 0;
+    private int forwardPauseCooldown = 0;
 
-    public NeuroBetaRotation(int kNeighbors, double mouseSensitivity) {
-        this.kNeighbors = Mth.clamp(kNeighbors, 1, 16);
-        this.mouseSensitivity = Mth.clamp(mouseSensitivity, 0.05, 2.0);
+    private boolean csvLoaded = false;
+
+    public NeuroBetaRotation() {
         seedDefaultPatterns();
     }
 
-    public void reset() {
-        initialized = false;
-        yawVel = 0.0;
-        pitchVel = 0.0;
-        netYawAccumulation = 0.0;
-        fatigueLevel = 0.0;
-        reactionLagTicks = 0;
-        moveCadenceTicks = 0;
-        forwardPulseCooldown = 0;
-        activeForward = 0f;
-        activeStrafe = 0f;
-        targetHistory.clear();
-        recentYawSteps.clear();
+    public static Path defaultCsvPath() {
+        return FabricLoader.getInstance().getGameDir().resolve("onetap").resolve("neuro_beta_patterns.csv");
     }
 
-    public void addPattern(PatternSample sample) {
-        if (sample != null) {
-            bank.add(sample);
+    private void ensureCsvLoaded() {
+        if (csvLoaded) {
+            return;
+        }
+        csvLoaded = true;
+        Path path = defaultCsvPath();
+        if (!Files.exists(path)) {
+            return;
+        }
+        try (BufferedReader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                PatternSample s = PatternSample.fromCsvLine(line);
+                if (s != null) {
+                    bank.add(s);
+                }
+            }
+        } catch (IOException ignored) {
         }
     }
 
-    public void recordManualSample(PatternSample sample) {
+    public void recordSample(PatternSample sample) {
         if (sample != null) {
             bank.add(sample);
-            recordedSession.add(sample);
+            recorded.add(sample);
         }
     }
 
-    public int getPatternCount() {
-        return bank.size();
-    }
-
-    public int getRecordedSessionCount() {
-        return recordedSession.size();
-    }
-
-    public int savePatternsToCsv(Path filePath) throws IOException {
-        Path parent = filePath.getParent();
+    public int saveRecorded(Path targetFile) throws IOException {
+        Path parent = targetFile.getParent();
         if (parent != null) {
             Files.createDirectories(parent);
         }
-        List<PatternSample> toSave = recordedSession.isEmpty() ? bank : recordedSession;
-        try (BufferedWriter writer = Files.newBufferedWriter(filePath, StandardCharsets.UTF_8)) {
+        List<PatternSample> list = recorded.isEmpty() ? bank : recorded;
+        try (BufferedWriter writer = Files.newBufferedWriter(targetFile, StandardCharsets.UTF_8)) {
             writer.write(CSV_HEADER);
             writer.newLine();
-            for (PatternSample s : toSave) {
+            for (PatternSample s : list) {
                 writer.write(s.toCsvLine());
                 writer.newLine();
             }
         }
-        return toSave.size();
+        return list.size();
     }
 
-    public int appendRecordedToCsv(Path filePath) throws IOException {
-        if (recordedSession.isEmpty()) {
+    public int appendRecorded(Path targetFile) throws IOException {
+        if (recorded.isEmpty()) {
             return 0;
         }
-        Path parent = filePath.getParent();
+        Path parent = targetFile.getParent();
         if (parent != null) {
             Files.createDirectories(parent);
         }
-        boolean exists = Files.exists(filePath);
+        boolean exists = Files.exists(targetFile);
         try (BufferedWriter writer = Files.newBufferedWriter(
-                filePath,
+                targetFile,
                 StandardCharsets.UTF_8,
                 StandardOpenOption.CREATE,
                 StandardOpenOption.APPEND
@@ -257,124 +226,115 @@ public class NeuroBetaRotation {
                 writer.write(CSV_HEADER);
                 writer.newLine();
             }
-            for (PatternSample s : recordedSession) {
+            for (PatternSample s : recorded) {
                 writer.write(s.toCsvLine());
                 writer.newLine();
             }
         }
-        int count = recordedSession.size();
-        recordedSession.clear();
+        int count = recorded.size();
+        recorded.clear();
         return count;
     }
 
-    public int loadPatternsFromCsv(Path filePath, boolean clearExisting) throws IOException {
-        if (!Files.exists(filePath)) {
-            return 0;
+    public Vec2 computeHumanMoveFix(float rawForward, float rawStrafe, double currentRotYaw, double targetYaw, double distance, boolean strafeSpike) {
+        ThreadLocalRandom rng = ThreadLocalRandom.current();
+        if (forwardPauseCooldown > 0) {
+            forwardPauseCooldown--;
         }
-        List<PatternSample> loaded = new ArrayList<>();
-        try (BufferedReader reader = Files.newBufferedReader(filePath, StandardCharsets.UTF_8)) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                PatternSample parsed = PatternSample.fromCsvLine(line);
-                if (parsed != null) {
-                    loaded.add(parsed);
-                }
-            }
+
+        double mag = Math.hypot(rawForward, rawStrafe);
+        if (mag < 0.05) {
+            lastMoveForward = 0.0F;
+            lastMoveStrafe = 0.0F;
+            return new Vec2(0.0F, 0.0F);
         }
-        if (clearExisting) {
-            bank.clear();
-            seedDefaultPatterns();
+
+        double desiredAngleRad = Math.toRadians(targetYaw) + Math.atan2(-rawStrafe, rawForward);
+        double relAngle = desiredAngleRad - Math.toRadians(currentRotYaw);
+
+        double projForward = Math.cos(relAngle) * mag;
+        double projStrafe = -Math.sin(relAngle) * mag;
+
+        double yawDiff = Math.abs(Mth.wrapDegrees(targetYaw - currentRotYaw));
+        if (yawDiff < 3.0 && !strafeSpike && Math.abs(projStrafe) < 0.35) {
+            projStrafe = 0.0;
         }
-        bank.addAll(loaded);
-        return loaded.size();
+
+        if (distance < 1.8 && projForward > 0.0 && forwardPauseCooldown == 0 && rng.nextDouble() < 0.20) {
+            projForward = 0.0;
+            forwardPauseCooldown = rng.nextInt(5, 11);
+        }
+
+        if (moveHoldTicks > 0) {
+            moveHoldTicks--;
+            return new Vec2(lastMoveStrafe, lastMoveForward);
+        }
+
+        lastMoveForward = quantizeAxis((float) projForward);
+        lastMoveStrafe = quantizeAxis((float) projStrafe);
+        moveHoldTicks = rng.nextInt(2, 5);
+        return new Vec2(lastMoveStrafe, lastMoveForward);
     }
 
-    /**
-     * Captures a PvP pattern sample from manual aiming toward the target's bounding box.
-     */
-    public PatternSample captureCurrentSample(LocalPlayer player, Entity target, Vec3 manualAimPoint) {
-        Vec3 eyePos = player.getEyePosition(1.0f);
-        AABB box = target.getBoundingBox();
-        Vec3 center = box.getCenter();
-        Vec3 targetVel = target.getDeltaMovement();
-        Vec3 playerVel = player.getDeltaMovement();
-
-        double[] directAngles = computeAnglesToPoint(eyePos, center);
-        double[] actualAngles = computeAnglesToPoint(eyePos, manualAimPoint);
-
-        double distance = eyePos.distanceTo(center);
-        Vec3 flatDir = new Vec3(center.x - eyePos.x, 0.0, center.z - eyePos.z);
-        double flatLen = flatDir.length();
-        Vec3 flatUnit = flatLen > 1e-6 ? flatDir.scale(1.0 / flatLen) : new Vec3(0.0, 0.0, 1.0);
-        Vec3 flatRight = new Vec3(-flatUnit.z, 0.0, flatUnit.x);
-
-        Vec3 relFlatVel = new Vec3(targetVel.x - playerVel.x, 0.0, targetVel.z - playerVel.z);
-        double radialApproach = relFlatVel.dot(flatUnit);
-        double lateralSpeed = Math.abs(relFlatVel.dot(flatRight));
-        double speedXz = Math.hypot(playerVel.x, playerVel.z);
-
-        double spanX = Math.max(1e-4, box.maxX - box.minX);
-        double spanY = Math.max(1e-4, box.maxY - box.minY);
-        double spanZ = Math.max(1e-4, box.maxZ - box.minZ);
-
-        double relX = Mth.clamp(((manualAimPoint.x - box.minX) / spanX) - 0.5, -0.45, 0.45);
-        double relY = Mth.clamp((manualAimPoint.y - box.minY) / spanY, 0.15, 0.92);
-        double relZ = Mth.clamp(((manualAimPoint.z - box.minZ) / spanZ) - 0.5, -0.45, 0.45);
-
-        return new PatternSample(
-                Mth.clamp(speedXz / 0.45, 0.0, 2.0),
-                Mth.clamp(playerVel.y / 0.60, -2.0, 2.0),
-                Mth.clamp(radialApproach / 0.40, -2.0, 2.0),
-                Mth.clamp(lateralSpeed / 0.40, 0.0, 2.0),
-                Mth.clamp(distance / 6.0, 0.0, 2.0),
-                Mth.clamp(Math.abs(Mth.wrapDegrees(directAngles[0] - actualAngles[0])) / 60.0, 0.0, 2.0),
-                Mth.clamp(Math.abs(directAngles[1] - actualAngles[1]) / 45.0, 0.0, 2.0),
-                Mth.clamp(computeTargetAccelXz() / 0.25, 0.0, 2.0),
-                relX,
-                relY,
-                relZ
-        );
+    private static float quantizeAxis(float v) {
+        if (Math.abs(v) < 0.22F) {
+            return 0.0F;
+        }
+        return v > 0.0F ? 1.0F : -1.0F;
     }
 
-    public RotationResult tick(
-            Minecraft mc,
-            LocalPlayer player,
-            Entity target,
-            double dt,
-            float rawForward,
-            float rawStrafe
+    @Override
+    public Rotations m_9(
+            float lastYaw,
+            float lastPitch,
+            Rotations baseRotations,
+            AABB aABB,
+            boolean flag,
+            float floatValue3,
+            float dtSeconds,
+            LivingEntity livingEntity,
+            Vec3 vec3,
+            boolean flag2
     ) {
-        double safeDt = Mth.clamp(dt, 0.005, 0.1);
+        LocalPlayer player = MinecraftAccess.MINECRAFT.player;
+        if (player == null) {
+            return baseRotations;
+        }
+        ensureCsvLoaded();
+
+        double dt = Mth.clamp(dtSeconds > 0.0F ? dtSeconds : 0.05F, 0.005F, 0.1F);
         ThreadLocalRandom rng = ThreadLocalRandom.current();
 
         if (!initialized) {
-            this.yaw = Mth.wrapDegrees(player.getYRot());
-            this.pitch = Mth.clamp(player.getXRot(), -89.9f, 89.9f);
-            this.laggedTargetYaw = this.yaw;
-            this.laggedTargetPitch = this.pitch;
-            this.initialized = true;
+            simYaw = Mth.wrapDegrees(lastYaw);
+            simPitch = Mth.clamp(lastPitch, -89.9F, 89.9F);
+            laggedYaw = simYaw;
+            laggedPitch = simPitch;
+            initialized = true;
         }
 
-        Vec3 eyePos = player.getEyePosition(1.0f);
-        AABB box = target.getBoundingBox();
-        Vec3 targetVel = target.getDeltaMovement();
+        Vec3 eye = player.getEyePosition(1.0F);
+        AABB box = livingEntity != null ? livingEntity.getBoundingBox() : aABB;
+        Vec3 targetVel = livingEntity != null ? livingEntity.getDeltaMovement() : Vec3.ZERO;
         Vec3 playerVel = player.getDeltaMovement();
 
-        recordTargetSnapshot(new TargetSnapshot(target.position(), targetVel, box, player.tickCount));
-        double targetAccelXz = computeTargetAccelXz();
-        boolean strafeSpike = targetAccelXz > 0.14;
+        if (livingEntity != null) {
+            recordSnapshot(new TargetSnapshot(livingEntity.position(), targetVel, box, player.tickCount));
+        }
 
+        double accelXz = computeTargetAccelXz();
+        boolean strafeSpike = accelXz > 0.14;
         if (strafeSpike && reactionLagTicks <= 0) {
             reactionLagTicks = rng.nextInt(1, 4);
         }
 
-        Vec3 rawCenter = box.getCenter();
-        double[] directAngles = computeAnglesToPoint(eyePos, rawCenter);
-        double directYaw = directAngles[0];
-        double directPitch = directAngles[1];
+        Vec3 center = box != null ? box.getCenter() : (vec3 != null ? vec3 : eye.add(0.0, 0.0, 3.0));
+        double[] direct = anglesTo(eye, center);
+        double directYaw = direct[0];
+        double directPitch = direct[1];
 
-        double distance = eyePos.distanceTo(rawCenter);
-        Vec3 flatDir = new Vec3(rawCenter.x - eyePos.x, 0.0, rawCenter.z - eyePos.z);
+        double distance = eye.distanceTo(center);
+        Vec3 flatDir = new Vec3(center.x - eye.x, 0.0, center.z - eye.z);
         double flatLen = flatDir.length();
         Vec3 flatUnit = flatLen > 1e-6 ? flatDir.scale(1.0 / flatLen) : new Vec3(0.0, 0.0, 1.0);
         Vec3 flatRight = new Vec3(-flatUnit.z, 0.0, flatUnit.x);
@@ -384,282 +344,182 @@ public class NeuroBetaRotation {
         double lateralSpeed = Math.abs(relFlatVel.dot(flatRight));
         double speedXz = Math.hypot(playerVel.x, playerVel.z);
 
-        double yawErrDeg = Math.abs(Mth.wrapDegrees(directYaw - this.yaw));
-        double pitchErrDeg = Math.abs(directPitch - this.pitch);
+        double yawErr = Math.abs(Mth.wrapDegrees(directYaw - simYaw));
+        double pitchErr = Math.abs(directPitch - simPitch);
 
-        PatternSample liveSample = new PatternSample(
+        double[] query = new double[]{
                 Mth.clamp(speedXz / 0.45, 0.0, 2.0),
                 Mth.clamp(playerVel.y / 0.60, -2.0, 2.0),
                 Mth.clamp(radialApproach / 0.40, -2.0, 2.0),
                 Mth.clamp(lateralSpeed / 0.40, 0.0, 2.0),
                 Mth.clamp(distance / 6.0, 0.0, 2.0),
-                Mth.clamp(yawErrDeg / 60.0, 0.0, 2.0),
-                Mth.clamp(pitchErrDeg / 45.0, 0.0, 2.0),
-                Mth.clamp(targetAccelXz / 0.25, 0.0, 2.0),
-                0.0,
-                0.64,
-                0.0
-        );
+                Mth.clamp(yawErr / 60.0, 0.0, 2.0),
+                Mth.clamp(pitchErr / 45.0, 0.0, 2.0),
+                Mth.clamp(accelXz / 0.25, 0.0, 2.0)
+        };
 
-        // 1. Vector k-NN lookup for hitbox aim point offsets
-        double[] knnOffsets = queryNearestOffsets(liveSample.asVector());
-        double offsetLerp = 1.0 - Math.exp(-11.0 * safeDt);
-        smoothOffsetX += (knnOffsets[0] - smoothOffsetX) * offsetLerp;
-        smoothOffsetY += (knnOffsets[1] - smoothOffsetY) * offsetLerp;
-        smoothOffsetZ += (knnOffsets[2] - smoothOffsetZ) * offsetLerp;
+        double[] knn = queryOffsets(query);
+        double lerpFactor = 1.0 - Math.exp(-11.0 * dt);
+        offsetX += (knn[0] - offsetX) * lerpFactor;
+        offsetY += (knn[1] - offsetY) * lerpFactor;
+        offsetZ += (knn[2] - offsetZ) * lerpFactor;
 
-        double overshootBiasYaw = 0.0;
-        double overshootBiasPitch = 0.0;
+        Vec3 aimTarget = box != null
+                ? new Vec3(
+                        Mth.lerp(0.5 + offsetX, box.minX, box.maxX),
+                        Mth.lerp(Mth.clamp(offsetY, 0.12, 0.94), box.minY, box.maxY),
+                        Mth.lerp(0.5 + offsetZ, box.minZ, box.maxZ)
+                )
+                : center;
+
+        double[] aimAngles = anglesTo(eye, aimTarget);
+        double desiredYaw = aimAngles[0];
+        double desiredPitch = aimAngles[1];
+
         if (strafeSpike && rng.nextDouble() < 0.28) {
             double sign = Math.signum(relFlatVel.dot(flatRight));
-            overshootBiasYaw = sign * rng.nextDouble(0.8, 2.4);
-            overshootBiasPitch = rng.nextDouble(-1.1, 1.1);
+            desiredYaw = Mth.wrapDegrees(desiredYaw + sign * rng.nextDouble(0.8, 2.2));
+            desiredPitch = Mth.clamp(desiredPitch + rng.nextDouble(-1.0, 1.0), -89.9, 89.9);
         }
 
-        Vec3 aimPoint = new Vec3(
-                Mth.lerp(0.5 + smoothOffsetX, box.minX, box.maxX),
-                Mth.lerp(Mth.clamp(smoothOffsetY, 0.12, 0.94), box.minY, box.maxY),
-                Mth.lerp(0.5 + smoothOffsetZ, box.minZ, box.maxZ)
-        );
-
-        double[] aimAngles = computeAnglesToPoint(eyePos, aimPoint);
-        double desiredYaw = Mth.wrapDegrees(aimAngles[0] + overshootBiasYaw);
-        double desiredPitch = Mth.clamp(aimAngles[1] + overshootBiasPitch, -89.9, 89.9);
-
-        // 2. Reaction delay buffer
         if (reactionLagTicks > 0) {
             reactionLagTicks--;
         } else {
-            double lagFollow = 1.0 - Math.exp(-18.0 * safeDt);
-            laggedTargetYaw = Mth.wrapDegrees(laggedTargetYaw + Mth.wrapDegrees(desiredYaw - laggedTargetYaw) * lagFollow);
-            laggedTargetPitch += (desiredPitch - laggedTargetPitch) * lagFollow;
+            double lagAlpha = 1.0 - Math.exp(-18.0 * dt);
+            laggedYaw = Mth.wrapDegrees(laggedYaw + Mth.wrapDegrees(desiredYaw - laggedYaw) * lagAlpha);
+            laggedPitch += (desiredPitch - laggedPitch) * lagAlpha;
         }
 
-        // 3. Fatigue & critically damped spring oscillator
-        double stepMag = Math.hypot(yawVel, pitchVel) * safeDt;
-        fatigueLevel = Mth.clamp(fatigueLevel + (stepMag > 3.5 ? 0.015 : -0.008), 0.0, 1.0);
+        double stepMag = Math.hypot(velYaw, velPitch) * dt;
+        fatigue = Mth.clamp(fatigue + (stepMag > 3.5 ? 0.015 : -0.008), 0.0, 1.0);
 
-        double omega = 14.5 - fatigueLevel * 2.2;
-        double zeta = 0.94 + fatigueLevel * 0.08;
+        double omega = 14.5 - fatigue * 2.2;
+        double zeta = 0.94 + fatigue * 0.08;
 
-        double errYaw = Mth.wrapDegrees(laggedTargetYaw - this.yaw);
-        double errPitch = laggedTargetPitch - this.pitch;
+        double errYaw = Mth.wrapDegrees(laggedYaw - simYaw);
+        double errPitch = laggedPitch - simPitch;
 
-        if (Math.abs(netYawAccumulation + errYaw) > 900.0) {
+        if (Math.abs(netYawAccum + errYaw) > 900.0) {
             errYaw *= 0.6;
         }
 
-        double accelYaw = omega * omega * errYaw - 2.0 * zeta * omega * yawVel;
-        double accelPitch = omega * omega * errPitch - 2.0 * zeta * omega * pitchVel;
+        double accYaw = omega * omega * errYaw - 2.0 * zeta * omega * velYaw;
+        double accPitch = omega * omega * errPitch - 2.0 * zeta * omega * velPitch;
 
-        yawVel += accelYaw * safeDt;
-        pitchVel += accelPitch * safeDt;
+        velYaw += accYaw * dt;
+        velPitch += accPitch * dt;
 
-        double speedNorm = Mth.clamp(Math.hypot(yawVel, pitchVel) / 260.0, 0.10, 1.0);
-        double jitterYaw = rng.nextGaussian() * 0.19 * speedNorm;
-        double jitterPitch = rng.nextGaussian() * 0.13 * speedNorm;
+        double speedFactor = Mth.clamp(Math.hypot(velYaw, velPitch) / 260.0, 0.10, 1.0);
+        double jitterYaw = rng.nextGaussian() * 0.18 * speedFactor;
+        double jitterPitch = rng.nextGaussian() * 0.12 * speedFactor;
 
-        double rawDeltaYaw = yawVel * safeDt + jitterYaw;
-        double rawDeltaPitch = pitchVel * safeDt + jitterPitch;
+        double dYaw = Mth.clamp(velYaw * dt + jitterYaw, -MAX_STEP_YAW, MAX_STEP_YAW);
+        double dPitch = Mth.clamp(velPitch * dt + jitterPitch, -MAX_STEP_PITCH, MAX_STEP_PITCH);
 
-        // 4. Sensitivity / GCD soft quantization
-        double quantizedDeltaYaw = quantizeBySensitivity(rawDeltaYaw);
-        double quantizedDeltaPitch = quantizeBySensitivity(rawDeltaPitch);
+        double nextYaw = Mth.wrapDegrees(simYaw + dYaw);
+        double nextPitch = Mth.clamp(simPitch + dPitch, -89.9, 89.9);
 
-        double nextYaw = Mth.wrapDegrees(this.yaw + quantizedDeltaYaw);
-        double nextPitch = Mth.clamp(this.pitch + quantizedDeltaPitch, -89.9, 89.9);
+        netYawAccum = Mth.clamp(netYawAccum + Mth.wrapDegrees(nextYaw - simYaw), -1080.0, 1080.0);
+        simYaw = nextYaw;
+        simPitch = nextPitch;
 
-        double actualStepYaw = Mth.wrapDegrees(nextYaw - this.yaw);
-        netYawAccumulation = Mth.clamp(netYawAccumulation + actualStepYaw, -1080.0, 1080.0);
-        recordYawStep(actualStepYaw);
+        float rawFwd = player.input != null ? player.input.forwardImpulse : 0.0F;
+        float rawStr = player.input != null ? player.input.leftImpulse : 0.0F;
+        computeHumanMoveFix(rawFwd, rawStr, simYaw, directYaw, distance, strafeSpike);
 
-        this.yaw = nextYaw;
-        this.pitch = nextPitch;
-
-        // 5. Humanized MoveFix
-        float[] moveOut = computeHumanMoveFix(
-                rawForward,
-                rawStrafe,
-                this.yaw,
-                directYaw,
-                distance,
-                strafeSpike,
-                rng
-        );
-
-        PatternSample finalSample = new PatternSample(
-                liveSample.normSpeedXz(),
-                liveSample.normSpeedY(),
-                liveSample.radialApproach(),
-                liveSample.lateralSpeed(),
-                liveSample.normDistance(),
-                liveSample.normYawErr(),
-                liveSample.normPitchErr(),
-                liveSample.targetAccelXz(),
-                smoothOffsetX,
-                smoothOffsetY,
-                smoothOffsetZ
-        );
-
-        return new RotationResult(
-                (float) this.yaw,
-                (float) this.pitch,
-                moveOut[0],
-                moveOut[1],
-                aimPoint,
-                quantizedDeltaYaw,
-                quantizedDeltaPitch,
-                strafeSpike,
-                finalSample
-        );
+        return new Rotations((float) simYaw, (float) simPitch);
     }
 
-    private double quantizeBySensitivity(double deltaDeg) {
-        double f = mouseSensitivity * 0.6 + 0.2;
-        double gcdUnit = (f * f * f) * 8.0 * VANILLA_MOUSE_STEP;
-        if (gcdUnit <= 1e-7) {
-            return deltaDeg;
-        }
-        double snapped = Math.round(deltaDeg / gcdUnit) * gcdUnit;
-        return Mth.lerp(0.75, deltaDeg, snapped);
+    @Override
+    public Rotations m_5(float lastYaw, float lastPitch, Rotations rotations, AABB aABB, boolean flag, float floatValue3, float dtSeconds) {
+        return this.m_9(lastYaw, lastPitch, rotations, aABB, flag, floatValue3, dtSeconds, null, null, false);
     }
 
-    private double[] queryNearestOffsets(double[] queryVec) {
+    @Override
+    public void m_1_void() {
+        resetState();
+    }
+
+    @Override
+    public void m_8_void() {
+        resetState();
+    }
+
+    private void resetState() {
+        initialized = false;
+        velYaw = 0.0;
+        velPitch = 0.0;
+        netYawAccum = 0.0;
+        fatigue = 0.0;
+        reactionLagTicks = 0;
+        moveHoldTicks = 0;
+        forwardPauseCooldown = 0;
+        lastMoveForward = 0.0F;
+        lastMoveStrafe = 0.0F;
+        history.clear();
+    }
+
+    private double[] queryOffsets(double[] query) {
         if (bank.isEmpty()) {
-            return new double[]{0.0, 0.62, 0.0};
+            return new double[]{0.0, 0.64, 0.0};
         }
 
-record ScoredSample(PatternSample sample, double distance) {}
-        List<ScoredSample> scored = new ArrayList<>(bank.size());
-
+        record Scored(PatternSample s, double dist) {}
+        List<Scored> scored = new ArrayList<>(bank.size());
         for (PatternSample s : bank) {
             double[] v = s.asVector();
-            double sum = 0.0;
-            for (int i = 0; i < queryVec.length; i++) {
-                double d = (queryVec[i] - v[i]) * FEATURE_WEIGHTS[i];
-                sum += d * d;
+            double sumSq = 0.0;
+            for (int i = 0; i < query.length; i++) {
+                double diff = (query[i] - v[i]) * FEATURE_WEIGHTS[i];
+                sumSq += diff * diff;
             }
-            scored.add(new ScoredSample(s, Math.sqrt(sum)));
+            scored.add(new Scored(s, Math.sqrt(sumSq)));
         }
 
-        scored.sort(Comparator.comparingDouble(ScoredSample::distance));
+        scored.sort(Comparator.comparingDouble(Scored::dist));
 
-        int limit = Math.min(kNeighbors, scored.size());
-        double weightTotal = 0.0;
-        double sumX = 0.0;
-        double sumY = 0.0;
-        double sumZ = 0.0;
-
-        for (int i = 0; i < limit; i++) {
-            ScoredSample entry = scored.get(i);
-            double w = 1.0 / (Math.pow(entry.distance(), 1.35) + 0.04);
-            weightTotal += w;
-            sumX += entry.sample().relAimX() * w;
-            sumY += entry.sample().relAimY() * w;
-            sumZ += entry.sample().relAimZ() * w;
+        int n = Math.min(K_NEIGHBORS, scored.size());
+        double wSum = 0.0;
+        double sumX = 0.0, sumY = 0.0, sumZ = 0.0;
+        for (int i = 0; i < n; i++) {
+            Scored item = scored.get(i);
+            double w = 1.0 / (Math.pow(item.dist(), 1.35) + 0.04);
+            wSum += w;
+            sumX += item.s().relAimX() * w;
+            sumY += item.s().relAimY() * w;
+            sumZ += item.s().relAimZ() * w;
         }
 
-        if (weightTotal <= 1e-9) {
-            return new double[]{0.0, 0.62, 0.0};
+        if (wSum <= 1e-9) {
+            return new double[]{0.0, 0.64, 0.0};
         }
-
-        return new double[]{
-                sumX / weightTotal,
-                sumY / weightTotal,
-                sumZ / weightTotal
-        };
+        return new double[]{sumX / wSum, sumY / wSum, sumZ / wSum};
     }
 
-    private float[] computeHumanMoveFix(
-            float rawForward,
-            float rawStrafe,
-            double currentRotYaw,
-            double targetYaw,
-            double distance,
-            boolean strafeSpike,
-            ThreadLocalRandom rng
-    ) {
-        if (forwardPulseCooldown > 0) {
-            forwardPulseCooldown--;
+    private void recordSnapshot(TargetSnapshot snap) {
+        if (history.size() >= 20) {
+            history.removeFirst();
         }
-
-        double moveMag = Math.hypot(rawForward, rawStrafe);
-        if (moveMag < 0.05) {
-            activeForward = 0f;
-            activeStrafe = 0f;
-            return new float[]{0f, 0f};
-        }
-
-        double desiredWorldAngleRad = Math.toRadians(targetYaw) + Math.atan2(-rawStrafe, rawForward);
-        double rotYawRad = Math.toRadians(currentRotYaw);
-        double relAngle = desiredWorldAngleRad - rotYawRad;
-
-        double projForward = Math.cos(relAngle) * moveMag;
-        double projStrafe = -Math.sin(relAngle) * moveMag;
-
-        double yawDiffDeg = Math.abs(Mth.wrapDegrees(targetYaw - currentRotYaw));
-        if (yawDiffDeg < 3.0 && !strafeSpike && Math.abs(projStrafe) < 0.35) {
-            projStrafe = 0.0;
-        }
-
-        if (distance < 1.80 && projForward > 0.0 && forwardPulseCooldown == 0 && rng.nextDouble() < 0.20) {
-            projForward = 0.0;
-            forwardPulseCooldown = rng.nextInt(5, 11);
-        }
-
-        if (moveCadenceTicks > 0) {
-            moveCadenceTicks--;
-            return new float[]{activeForward, activeStrafe};
-        }
-
-        activeForward = quantizeMoveAxis((float) projForward);
-        activeStrafe = quantizeMoveAxis((float) projStrafe);
-        moveCadenceTicks = rng.nextInt(2, 5);
-
-        return new float[]{activeForward, activeStrafe};
-    }
-
-    private static float quantizeMoveAxis(float val) {
-        if (Math.abs(val) < 0.22f) {
-            return 0f;
-        }
-        return val > 0f ? 1f : -1f;
-    }
-
-    private void recordTargetSnapshot(TargetSnapshot snapshot) {
-        if (targetHistory.size() >= 20) {
-            targetHistory.removeFirst();
-        }
-        targetHistory.addLast(snapshot);
-    }
-
-    private void recordYawStep(double step) {
-        if (recentYawSteps.size() >= 16) {
-            recentYawSteps.removeFirst();
-        }
-        recentYawSteps.addLast(step);
+        history.addLast(snap);
     }
 
     private double computeTargetAccelXz() {
-        if (targetHistory.size() < 3) {
+        if (history.size() < 3) {
             return 0.0;
         }
-        List<TargetSnapshot> list = new ArrayList<>(targetHistory);
+        List<TargetSnapshot> list = new ArrayList<>(history);
         TargetSnapshot last = list.get(list.size() - 1);
         TargetSnapshot prev = list.get(list.size() - 2);
-        double dvx = last.vel().x - prev.vel().x;
-        double dvz = last.vel().z - prev.vel().z;
-        return Math.hypot(dvx, dvz);
+        return Math.hypot(last.vel().x - prev.vel().x, last.vel().z - prev.vel().z);
     }
 
-    private static double[] computeAnglesToPoint(Vec3 from, Vec3 to) {
+    private static double[] anglesTo(Vec3 from, Vec3 to) {
         double dx = to.x - from.x;
         double dy = to.y - from.y;
         double dz = to.z - from.z;
-        double horiz = Math.hypot(dx, dz);
-        double yawDeg = Math.toDegrees(Math.atan2(-dx, dz));
-        double pitchDeg = -Math.toDegrees(Math.atan2(dy, horiz));
-        return new double[]{Mth.wrapDegrees(yawDeg), Mth.clamp(pitchDeg, -89.9, 89.9)};
+        double yaw = Mth.wrapDegrees(Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+        double pitch = Mth.clamp(-Math.toDegrees(Math.atan2(dy, Math.hypot(dx, dz))), -89.9, 89.9);
+        return new double[]{yaw, pitch};
     }
 
     private void seedDefaultPatterns() {
