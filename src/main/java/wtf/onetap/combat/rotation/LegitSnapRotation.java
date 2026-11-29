@@ -36,7 +36,7 @@ public class LegitSnapRotation implements MinecraftAccess, RotationMode {
       this.floatValue10 = 0.5F;
       this.floatValue11 = 0.6F;
       this.floatValue12 = 0.5F;
-      this.floatValue15 = 0.26F;
+      this.floatValue15 = rollReadinessThreshold();
    }
 
    @Override
@@ -66,10 +66,12 @@ public class LegitSnapRotation implements MinecraftAccess, RotationMode {
       switch (this.value) {
          case 0:
             long longValue3 = System.currentTimeMillis();
-            boolean flag4 = floatValue18 >= this.floatValue15 && longValue3 - this.longValue > 160L && longValue3 >= this.longValue2;
+            long minSnapGapMs = ThreadLocalRandom.current().nextLong(70L, 120L);
+            boolean flag4 = floatValue18 >= this.floatValue15 && longValue3 - this.longValue > minSnapGapMs && longValue3 >= this.longValue2;
             if (flag4 && !m_6(floatValue21, floatValue22, aABB, 0.08, 0.12)) {
                this.floatValue3 = floatValue21;
                this.floatValue4 = floatValue22;
+               this.floatValue15 = rollReadinessThreshold();
                this.m_8_void(1.0F);
                this.m_5(aABB, true);
             }
@@ -112,7 +114,7 @@ public class LegitSnapRotation implements MinecraftAccess, RotationMode {
       if (this.value != 0 && this.value != 4 && this.value != 5) {
          this.longValue = System.currentTimeMillis();
          this.value = 4;
-         this.floatValue13 = ThreadLocalRandom.current().nextFloat(0.03F, 0.085F);
+         this.floatValue13 = ThreadLocalRandom.current().nextFloat(0.015F, 0.045F);
       }
    }
 
@@ -122,7 +124,11 @@ public class LegitSnapRotation implements MinecraftAccess, RotationMode {
       this.value = 0;
       this.longValue2 = 0L;
       this.longValue = 0L;
-      this.floatValue15 = ThreadLocalRandom.current().nextFloat(0.6F, 0.72F);
+      this.floatValue15 = rollReadinessThreshold();
+   }
+
+   private static float rollReadinessThreshold() {
+      return ThreadLocalRandom.current().nextFloat(0.16F, 0.25F);
    }
 
    private static boolean m_6(float floatValue16, float floatValue17, AABB aABB, double doubleValue, double doubleValue2) {
@@ -163,11 +169,12 @@ public class LegitSnapRotation implements MinecraftAccess, RotationMode {
       this.floatValue8 = 0.0F;
       this.floatValue14 = 0.0F;
       if (flag2) {
-         this.floatValue7 = floatValue16 > 25.0F ? threadLocalRandom.nextFloat(0.93F, 1.06F) : 1.0F;
+         this.floatValue7 = floatValue16 > 25.0F ? threadLocalRandom.nextFloat(0.95F, 1.05F) : 1.0F;
          this.floatValue9 = randomSpeed(floatValue16);
       } else {
          this.floatValue7 = 1.0F;
-         this.floatValue9 = 0.02F + 9.0E-4F * floatValue16;
+         float jitterFactor = threadLocalRandom.nextFloat(0.82F, 1.18F);
+         this.floatValue9 = (0.014F + 6.5E-4F * floatValue16) * jitterFactor;
       }
 
       this.value = 1;
@@ -177,13 +184,13 @@ public class LegitSnapRotation implements MinecraftAccess, RotationMode {
       this.floatValue8 += floatValue16;
       Rotations rotations = this.m_7_C3b(aABB);
       float floatValue17 = Mth.clamp(this.floatValue8 / this.floatValue9, 0.0F, 1.0F);
-      float floatValue18 = Mth.clamp((this.floatValue8 - 0.006F) / this.floatValue9, 0.0F, 1.0F);
+      float floatValue18 = Mth.clamp((this.floatValue8 - 0.004F) / this.floatValue9, 0.0F, 1.0F);
       this.floatValue = this.floatValue5 + Mth.wrapDegrees(rotations.getFloatValue() - this.floatValue5) * this.floatValue7 * smootherStep(floatValue17);
       this.floatValue2 = Mth.clamp(this.floatValue6 + (rotations.getFloatValue2() - this.floatValue6) * this.floatValue7 * smootherStep(floatValue18), -90.0F, 90.0F);
       if (!(floatValue17 < 1.0F)) {
          if (this.floatValue7 != 1.0F) {
             this.value = 2;
-            this.floatValue13 = ThreadLocalRandom.current().nextFloat(0.02F, 0.045F);
+            this.floatValue13 = ThreadLocalRandom.current().nextFloat(0.012F, 0.028F);
          } else {
             this.value = 3;
             this.floatValue14 = 0.0F;
@@ -193,10 +200,11 @@ public class LegitSnapRotation implements MinecraftAccess, RotationMode {
 
    private void m_8(float floatValue16, AABB aABB) {
       this.floatValue14 += floatValue16;
-      if (this.floatValue14 > 0.5F) {
-         this.longValue2 = System.currentTimeMillis() + 900L;
+      if (this.floatValue14 > 0.35F) {
+         long cooldownMs = ThreadLocalRandom.current().nextLong(420L, 680L);
+         this.longValue2 = System.currentTimeMillis() + cooldownMs;
          this.value = 4;
-         this.floatValue13 = ThreadLocalRandom.current().nextFloat(0.03F, 0.085F);
+         this.floatValue13 = ThreadLocalRandom.current().nextFloat(0.015F, 0.045F);
       } else {
          if (!m_6(this.floatValue, this.floatValue2, aABB, 0.04, 0.06)) {
             this.m_8_void(0.5F);
@@ -210,14 +218,14 @@ public class LegitSnapRotation implements MinecraftAccess, RotationMode {
       this.floatValue5 = this.floatValue;
       this.floatValue6 = this.floatValue2;
       this.floatValue8 = 0.0F;
-      this.floatValue9 = randomSpeed(floatValue18) * ThreadLocalRandom.current().nextFloat(1.0F, 1.2F);
+      this.floatValue9 = randomSpeed(floatValue18) * ThreadLocalRandom.current().nextFloat(0.88F, 1.15F);
       this.value = 5;
    }
 
    private void m_9_void(float floatValue16, float floatValue17, float floatValue18) {
       this.floatValue8 += floatValue16;
       float floatValue19 = Mth.clamp(this.floatValue8 / this.floatValue9, 0.0F, 1.0F);
-      float floatValue20 = Mth.clamp((this.floatValue8 - 0.006F) / this.floatValue9, 0.0F, 1.0F);
+      float floatValue20 = Mth.clamp((this.floatValue8 - 0.004F) / this.floatValue9, 0.0F, 1.0F);
       this.floatValue = this.floatValue5 + Mth.wrapDegrees(floatValue17 - this.floatValue5) * smootherStep(floatValue19);
       this.floatValue2 = Mth.clamp(this.floatValue6 + (floatValue18 - this.floatValue6) * smootherStep(floatValue20), -90.0F, 90.0F);
       if (floatValue19 >= 1.0F) {
@@ -226,8 +234,8 @@ public class LegitSnapRotation implements MinecraftAccess, RotationMode {
    }
 
    private static float randomSpeed(float floatValue16) {
-      float floatValue17 = 0.028F + 9.0E-4F * floatValue16;
-      return Mth.clamp(floatValue17 * ThreadLocalRandom.current().nextFloat(0.9F, 1.15F), 0.032F, 0.13F);
+      float floatValue17 = 0.018F + 6.5E-4F * floatValue16;
+      return Mth.clamp(floatValue17 * ThreadLocalRandom.current().nextFloat(0.82F, 1.18F), 0.020F, 0.085F);
    }
 
    private static float smootherStep(float floatValue16) {
