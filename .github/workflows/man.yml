@@ -1,5 +1,5 @@
 
-name: Create Item Replacer and Nova
+name: Create Items and Models Folders
 
 on:
   workflow_dispatch:
@@ -17,16 +17,16 @@ jobs:
 
       - name: Create folders
         run: |
-          mkdir -p src/main/resources/assets/onetap/textures/item_replacer/sword
-          mkdir -p src/main/resources/assets/onetap/textures/nova
-          touch src/main/resources/assets/onetap/textures/item_replacer/sword/.gitkeep
-          touch src/main/resources/assets/onetap/textures/nova/.gitkeep
+          mkdir -p src/main/resources/assets/onetap/items
+          mkdir -p src/main/resources/assets/onetap/models
+          touch src/main/resources/assets/onetap/items/.gitkeep
+          touch src/main/resources/assets/onetap/models/.gitkeep
 
       - name: Commit folders
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add src/main/resources/assets/onetap/textures/item_replacer src/main/resources/assets/onetap/textures/nova
-          git commit -m "Create item_replacer and nova folders" || echo "Folders already exist"
+          git add src/main/resources/assets/onetap/items src/main/resources/assets/onetap/models
+          git commit -m "Create items and models folders" || echo "Folders already exist"
           git push
           
