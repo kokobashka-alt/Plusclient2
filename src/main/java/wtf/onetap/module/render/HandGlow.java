@@ -29,8 +29,7 @@ public class HandGlow extends Module {
       HandGlowRenderer.reset();
    }
 
-   // TODO: замени сигнатуру/аннотацию на ивент рендера из твоего клиента (как в других render-модулях)
-   public void onRender() {
+   public void m_3_void() {
       if (this.isEnabled() && MinecraftAccess.MINECRAFT.player != null) {
          if (!MinecraftAccess.MINECRAFT.options.getCameraType().isFirstPerson()) {
             HandGlowRenderer.reset();
