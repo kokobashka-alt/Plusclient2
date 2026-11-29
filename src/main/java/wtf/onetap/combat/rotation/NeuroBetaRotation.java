@@ -419,8 +419,10 @@ public class NeuroBetaRotation implements MinecraftAccess, RotationMode {
         double nextYaw = Mth.wrapDegrees(simYaw + dYaw);
         double nextPitch = Mth.clamp(simPitch + dPitch, -89.9, 89.9);
 
-          
-    
+        netYawAccum = Mth.clamp(netYawAccum + Mth.wrapDegrees(nextYaw - simYaw), -1080.0, 1080.0);
+        simYaw = nextYaw;
+        simPitch = nextPitch;
+
         Vec2 moveVec = player.input != null ? player.input.getMoveVector() : Vec2.ZERO;
         float rawFwd = moveVec.y;
         float rawStr = moveVec.x;
