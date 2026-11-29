@@ -11,22 +11,25 @@ import net.minecraft.world.phys.Vec3;
 import wtf.onetap.util.MinecraftAccess;
 
 /**
- * koprot (v2.1 Extended Biomechanical & Anti-ML Engine)
+ * koprot (v2.2 Curved Multipoint & Spherical Trigonometric Biomechanical Engine)
  *
  * Комплексная биомеханическая модель управления камерой для обхода трансформерных
  * античитов семейства Shard 2.1 (32-tick window + Dual-Model Cross-Check).
  *
  * Архитектурные контуры:
- * 1. VisuomotorPerceptionBuffer   — 16-тиковый буфер сенсорной задержки (140-240 мс) и детектор стрейфов.
- * 2. AnatomicalHitboxScanner      — фовеальная фиксация взгляда на 7 зонах хитбокса + саккадические перебросы.
- * 3. DualActuatorMotorModel       — связанная динамика «Предплечье (макро) + Кисть (микро)» с дугой кисти
- *                                   и сигнал-зависимым шумом Харриса-Волперта.
- * 4. NeuromuscularTremorSynthesizer — двухполосный процесс Орнштейна-Уленбека (постуральный дрейф + 9 Гц тремор).
- * 5. ClickKinematicsAndRecoil     — напряжение хвата перед кликом, механический импульс ЛКМ, follow-through
- *                                   на тиках +1..+5 и флинч при получении урона.
- * 6. CognitiveFatigueAndArousal   — динамика адреналина и утомления в затяжных боях (20-40+ секунд).
- * 7. MouseSensorEmulator          — статическое трение коврика, джиттер USB-поллинга и перенос остатка GCD.
- * 8. ShardWindowSelfAuditor       — онлайн-аудитор 32-тикового тензора из 6 признаков с авто-дренажем VL.
+ * 1. VisuomotorPerceptionBuffer      — 16-тиковый буфер сенсорной задержки (140-240 мс) и детектор стрейфов.
+ * 2. CurvedMultipointHitboxScanner   — человечный криволинейный мультипоинт на суперэллипсоиде тела
+ *                                      с квадратичными кривыми Безье между точками и фовеальным дрейфом.
+ * 3. DualActuatorMotorModel          — связанная динамика «Предплечье + Кисть» с фазово-модулированной
+ *                                      асимметричной кривой скорости sin(pi*u + beta*sin(pi*u)),
+ *                                      ортогональной C/S-кривизной траектории, сферической компенсацией
+ *                                      cos(pitch) и сигнал-зависимым шумом Харриса-Волперта.
+ * 4. NeuromuscularTremorSynthesizer    — двухполосный процесс Орнштейна-Уленбека (дрейф + 9 Гц тремор).
+ * 5. ClickKinematicsAndRecoil        — напряжение хвата перед кликом, импульс ЛКМ, follow-through
+ *                                      на тиках +1..+5 и флинч при получении урона.
+ * 6. CognitiveFatigueAndArousal      — динамика адреналина и утомления в затяжных боях (20-40+ секунд).
+ * 7. MouseSensorEmulator             — статическое трение коврика, джиттер USB-поллинга и перенос GCD.
+ * 8. ShardWindowSelfAuditor          — онлайн-аудитор 32-тикового тензора из 6 признаков с авто-дренажем VL.
  */
 public class KoprotRotation {
 
@@ -36,23 +39,25 @@ public class KoprotRotation {
 
     public enum GripProfile {
         /** Сбалансированный гибридный хват (Claw/Palm) — оптимален для длительных дуэлей */
-        HYBRID_BALANCED(1.00, 1.00, 0.032, 3, 4),
-        /** Агрессивный когтевой хват (Claw) — быстрее кисть, чуть выше тремор при клике */
-        CLAW_AGGRESSIVE(1.14, 1.18, 0.038, 3, 4),
-        /** Расслабленный ладонный хват (Palm) — мягче доводка, больше инерция предплечья */
-        PALM_RELAXED(0.86, 0.82, 0.024, 3, 5);
+        HYBRID_BALANCED(1.00, 1.00, 0.032, 0.14, 3, 4),
+        /** Агрессивный когтевой хват (Claw) — быстрее кисть, выраженная дуга флика */
+        CLAW_AGGRESSIVE(1.14, 1.18, 0.038, 0.17, 3, 4),
+        /** Расслабленный ладонный хват (Palm) — мягче доводка, плавная широкая дуга */
+        PALM_RELAXED(0.86, 0.82, 0.024, 0.11, 3, 5);
 
         final double forearmGain;
         final double wristGain;
         final double wristArcCurvature;
+        final double orthogonalArcBase;
         final int minReactionTicks;
         final int maxReactionTicks;
 
         GripProfile(double forearmGain, double wristGain, double wristArcCurvature,
-                    int minReactionTicks, int maxReactionTicks) {
+                    double orthogonalArcBase, int minReactionTicks, int maxReactionTicks) {
             this.forearmGain = forearmGain;
             this.wristGain = wristGain;
             this.wristArcCurvature = wristArcCurvature;
+            this.orthogonalArcBase = orthogonalArcBase;
             this.minReactionTicks = minReactionTicks;
             this.maxReactionTicks = maxReactionTicks;
         }
@@ -70,6 +75,12 @@ public class KoprotRotation {
         public double auditRiskDrainThreshold = 0.62;
         public int minDrainIntervalHits = 6;
         public int maxDrainIntervalHits = 10;
+        /** Коэффициент асимметрии синусоидального профиля скорости (пик разгона в начале, длинный хвост) */
+        public double velocitySkewBeta = 0.34;
+        /** Максимальный радиус кривизны ортогональной дуги траектории */
+        public double maxOrthogonalCurvature = 0.22;
+        /** Интенсивность криволинейного переката мультипоинта по поверхности тела */
+        public double multipointCurveArcFactor = 0.36;
     }
 
     // =========================================================================
@@ -80,7 +91,7 @@ public class KoprotRotation {
     private final BiomechanicalConfig config;
 
     private final VisuomotorPerceptionBuffer perceptionBuffer;
-    private final AnatomicalHitboxScanner hitboxScanner;
+    private final CurvedMultipointHitboxScanner multipointScanner;
     private final DualActuatorMotorModel motorModel;
     private final NeuromuscularTremorSynthesizer tremorSynthesizer;
     private final ClickKinematicsAndRecoil clickKinematics;
@@ -117,7 +128,7 @@ public class KoprotRotation {
         this.random = new Random(seed);
 
         this.perceptionBuffer = new VisuomotorPerceptionBuffer(this.random, this.config);
-        this.hitboxScanner = new AnatomicalHitboxScanner(this.random);
+        this.multipointScanner = new CurvedMultipointHitboxScanner(this.random, this.config);
         this.motorModel = new DualActuatorMotorModel(this.random, this.config);
         this.tremorSynthesizer = new NeuromuscularTremorSynthesizer(this.random);
         this.clickKinematics = new ClickKinematicsAndRecoil(this.random, this.config);
@@ -141,7 +152,7 @@ public class KoprotRotation {
         this.attackPerformedThisTick = false;
 
         this.perceptionBuffer.reset();
-        this.hitboxScanner.reset();
+        this.multipointScanner.reset();
         this.motorModel.reset();
         this.tremorSynthesizer.reset();
         this.clickKinematics.reset();
@@ -174,12 +185,10 @@ public class KoprotRotation {
             this.bufferDrainTicksRemaining--;
         }
 
-        // Обновляем когнитивное состояние (усталость/адреналин) и кинематику клика
         boolean hasValidTarget = target != null && target.isAlive();
         this.cognitiveState.tick(hasValidTarget, this.ticksSinceAttack);
         this.clickKinematics.tick(player, this.ticksSinceAttack);
 
-        // Если цели нет — плавное инерционное затухание скорости кисти с остаточным тремором
         if (!hasValidTarget) {
             handleIdleDeceleration();
             recordTickToAuditor(false);
@@ -187,19 +196,21 @@ public class KoprotRotation {
             return;
         }
 
-        // 1. Записываем состояние цели в буфер зрительно-моторной задержки
+        // 1. Записываем состояние цели в 16-тиковый буфер зрительно-моторной задержки
         this.perceptionBuffer.observeTarget(target, this.cognitiveState);
 
         // 2. Получаем воспринимаемую позицию цели с учётом латентности (140-240 мс) и инерции стрейфа
         Vec3 perceivedOrigin = this.perceptionBuffer.getPerceivedTargetOrigin(target);
         AABB perceivedBox = this.perceptionBuffer.getPerceivedBoundingBox(target, perceivedOrigin);
 
-        // 3. Выбираем анатомическую точку фиксации взгляда (фовеальный замок + саккады)
+        // 3. Вычисляем человечную криволинейную мультипоинт-точку на эллипсоиде тела (кривая Безье + фовеальный дрейф)
         boolean drainActive = isBufferDrainActive();
-        Vec3 aimPoint = this.hitboxScanner.computeAnatomicalAimPoint(
+        Vec3 aimPoint = this.multipointScanner.computeCurvedMultipointAim(
                 player,
                 target,
                 perceivedBox,
+                this.currentYaw,
+                this.currentPitch,
                 this.ticksSinceAttack,
                 drainActive,
                 this.cognitiveState
@@ -226,10 +237,12 @@ public class KoprotRotation {
         double fatigueFactor = this.cognitiveState.getFatigueLevel();
         this.tremorSynthesizer.step(gripTension, fatigueFactor);
 
-        // 7. Интегрируем двухконтурную модель «Предплечье + Кисть» (Minimum-Jerk + дуга кисти)
+        // 7. Интегрируем двухконтурную тригонометрическую модель «Предплечье + Кисть»
+        //    (асимметричный фазовый синус + C/S-кривизна траектории + cos(pitch) компенсация)
         MotorStepOutput motorOut = this.motorModel.step(
                 errorYaw,
                 errorPitch,
+                this.currentPitch,
                 this.ticksSinceAttack,
                 drainActive,
                 gripTension,
@@ -267,7 +280,6 @@ public class KoprotRotation {
 
     /**
      * Вызывать сразу после успешной отправки пакета атаки (attack_this_tick = 1).
-     * Запускает импульс нажатия ЛКМ, фазу follow-through (тики +1..+5) и счётчик дренажа буфера.
      */
     public void notifyAttackPerformed() {
         this.ticksSinceAttack = 0;
@@ -275,14 +287,14 @@ public class KoprotRotation {
         this.totalHitsInEngagement++;
 
         this.clickKinematics.onMouseClickDown(this.motorModel.getCombinedYawVelocity());
-        this.hitboxScanner.onHitLanded();
+        this.multipointScanner.onHitLanded();
+        this.motorModel.onImpulseEvent();
         this.cognitiveState.onSuccessfulHit();
 
-        // Разметка ударного тика t = 0 в 32-тиковом окне самоаудитора
         this.selfAuditor.markAttackOnLastTick();
 
         if (this.totalHitsInEngagement >= this.nextPlannedDrainHit) {
-            this.bufferDrainTicksRemaining = 5 + this.random.nextInt(5); // 5-9 тиков естественного ослабления
+            this.bufferDrainTicksRemaining = 5 + this.random.nextInt(5);
             int step = this.config.minDrainIntervalHits
                     + this.random.nextInt(Math.max(1, this.config.maxDrainIntervalHits - this.config.minDrainIntervalHits + 1));
             this.nextPlannedDrainHit = this.totalHitsInEngagement + step;
@@ -290,20 +302,20 @@ public class KoprotRotation {
     }
 
     /**
-     * Вызывать при промахе (свинг без попадания). Промахи в PvP критически важны,
-     * так как Shard 2.1 видит attack_this_tick = 1 даже при промахе.
+     * Вызывать при промахе (свинг без попадания).
      */
     public void notifyAttackSwingMiss() {
         this.ticksSinceAttack = 0;
         this.attackPerformedThisTick = true;
         this.clickKinematics.onMouseClickDown(this.motorModel.getCombinedYawVelocity() * 1.15);
-        this.hitboxScanner.onSwingMissed();
+        this.multipointScanner.onSwingMissed();
+        this.motorModel.onImpulseEvent();
         this.selfAuditor.markAttackOnLastTick();
     }
 
     /**
      * Возвращает true, если в текущем тике рекомендуется задержать клик на 1-2 тика
-     * для разрушения метрономной периодичности ударов (важно против Dual-Model Cross-Check).
+     * для разрушения метрономной периодичности ударов.
      */
     public boolean shouldJitterAttackTick() {
         if (this.cognitiveState.isInMicroAttentionLapse()) {
@@ -317,8 +329,6 @@ public class KoprotRotation {
 
     /**
      * Проверяет, пересекает ли текущий луч камеры хитбокс цели в пределах дистанции reach.
-     * Позволяет KillAura бить только тогда, когда биомеханическая доводка реально навелась на цель,
-     * исключая нелегитные удары «мимо хитбокса».
      */
     public boolean isCrosshairOnTarget(Entity target, double reach) {
         LocalPlayer player = MinecraftAccess.MINECRAFT.player;
@@ -329,7 +339,6 @@ public class KoprotRotation {
         Vec3 lookDir = getLookVector(this.currentYaw, this.currentPitch);
         Vec3 endPos = eyePos.add(lookDir.scale(reach));
 
-        // Небольшой запас 0.04 блока учитывает сетевую интерполяцию хитбокса на сервере
         AABB targetBox = target.getBoundingBox().inflate(0.04);
         if (targetBox.contains(eyePos)) {
             return true;
@@ -457,7 +466,6 @@ public class KoprotRotation {
                 Vec3 prevVel = this.velRing[prevIdx];
                 instantVel = currentPos.subtract(prevPos);
 
-                // Детект резкой смены направления горизонтального движения (A-D стрейф)
                 double prevHorizSq = prevVel.x * prevVel.x + prevVel.z * prevVel.z;
                 double currHorizSq = instantVel.x * instantVel.x + instantVel.z * instantVel.z;
                 if (prevHorizSq > 1.5E-4 && currHorizSq > 1.5E-4) {
@@ -469,7 +477,6 @@ public class KoprotRotation {
                     }
                 }
 
-                // Детект прыжка цели (вертикальный импульс)
                 if (prevVel.y <= 0.05 && instantVel.y > 0.28) {
                     this.activeReactionDelayTicks = Math.max(this.activeReactionDelayTicks, sampleReactionTicks(cognitive));
                 }
@@ -494,8 +501,6 @@ public class KoprotRotation {
             Vec3 delayedPos = this.posRing[delayedIdx];
             Vec3 delayedVel = this.velRing[delayedIdx];
 
-            // Предиктивная эфферентная копия: мозг экстраполирует движение по устаревшей скорости,
-            // что создаёт естественный «пролёт» прицела на 3-4 тика при резком стрейфе врага
             double forwardPredictionGain = (this.ticksSinceStrafeReversal <= effectiveDelay) ? 0.72 : 0.48;
             Vec3 perceived = delayedPos.add(delayedVel.scale(effectiveDelay * forwardPredictionGain));
 
@@ -529,141 +534,302 @@ public class KoprotRotation {
     }
 
     // =========================================================================
-    // 4. АНАТОМИЧЕСКИЙ СКАНЕР ХИТБОКСА (ФОВЕАЛЬНАЯ ФИКСАЦИЯ И САККАДЫ)
+    // 4. ЧЕЛОВЕЧНЫЙ КРИВОЛИНЕЙНЫЙ МУЛЬТИПОИНТ (СУПЕРЭЛЛИПСОИД + КРИВЫЕ БЕЗЬЕ)
     // =========================================================================
 
-    private static final class AnatomicalHitboxScanner {
-        // 7 анатомических зон (normX, normY, normZ) в координатах хитбокса
-        private static final double[][] ANATOMICAL_ZONES = {
-                {0.00, 0.76, 0.00}, // 0: Верхняя грудина (основная точка)
-                {-0.22, 0.78, 0.14}, // 1: Левая ключица
-                {0.22, 0.78, -0.14}, // 2: Правая ключица
-                {0.00, 0.86, 0.00}, // 3: Шея / подбородок
-                {0.00, 0.63, 0.00}, // 4: Солнечное сплетение
-                {-0.26, 0.71, -0.12}, // 5: Левое плечо
-                {0.26, 0.71, 0.12}  // 6: Правое плечо
+    /**
+     * В отличие от обычного мультипоинта, который прыгает по углам прямоугольного AABB
+     * и выдаёт себя резкими изломами траектории, данный модуль:
+     * 1) Строит 13 анатомических узлов на гладкой эллипсоидальной оболочке торса/плеч
+     *    в сферических координатах (азимут + элевация) с отступом от острых углов AABB;
+     * 2) Оценивает каждый узел по угловой близости к текущему взгляду (принцип наименьшего
+     *    усилия), глубине проникновения луча в хитбокс и биомеханическому весу зоны;
+     * 3) Переводит прицел между старым и новым мультипоинтом не по прямой, а по
+     *    3D квадратичной кривой Безье B(s) = (1-s)^2*P0 + 2(1-s)s*P_ctrl + s^2*P1,
+     *    огибающей анатомическую поверхность корпуса.
+     */
+    private static final class CurvedMultipointHitboxScanner {
+
+        // Узлы заданы в параметрических координатах эллипсоида:
+        // (azimuthRad, elevationNorm [-1..1], radialScale [0..1], baseWeight)
+        private static final double[][] ELLIPSOID_NODES = {
+                {0.00, 0.22, 0.55, 1.35},  // 0: Центр верхней грудины (основной фовеальный якорь)
+                {-0.52, 0.28, 0.72, 1.15}, // 1: Левая ключица
+                {0.52, 0.28, 0.72, 1.15},  // 2: Правая ключица
+                {0.00, 0.54, 0.48, 1.05},  // 3: Нижняя часть шеи / подбородок
+                {0.00, -0.18, 0.58, 1.02}, // 4: Солнечное сплетение
+                {-0.95, 0.14, 0.82, 0.96}, // 5: Левый дельтоид (передне-боковое плечо)
+                {0.95, 0.14, 0.82, 0.96},  // 6: Правый дельтоид (передне-боковое плечо)
+                {-0.62, -0.24, 0.76, 0.92},// 7: Левые верхние рёбра
+                {0.62, -0.24, 0.76, 0.92}, // 8: Правые верхние рёбра
+                {-1.38, 0.08, 0.88, 0.85}, // 9: Левый фланг (для боковых стрейфов и дренажа VL)
+                {1.38, 0.08, 0.88, 0.85},  // 10: Правый фланг (для боковых стрейфов и дренажа VL)
+                {0.00, -0.52, 0.62, 0.80}, // 11: Центр корпуса (при игре с возвышенности / прыжках)
+                {0.00, 0.72, 0.42, 0.78}   // 12: Верхняя область головы/шеи (при игре снизу вверх)
         };
 
         private final Random random;
+        private final BiomechanicalConfig config;
 
-        private int activeZoneIndex = 0;
-        private int fixationTicksRemaining = 0;
+        private int activeNodeIndex = 0;
+        private int holdTicksRemaining = 0;
 
-        // Медленный фовеальный дрейф внутри выбранной зоны (процесс Орнштейна-Уленбека)
+        // Параметры 3D квадратичной кривой Безье в нормализованном пространстве хитбокса [-1..1]
+        private Vec3 bezierStartNorm = new Vec3(0.0, 0.22, 0.30);
+        private Vec3 bezierControlNorm = new Vec3(0.05, 0.26, 0.38);
+        private Vec3 bezierEndNorm = new Vec3(0.0, 0.22, 0.30);
+        private double bezierProgress = 1.0;
+        private double bezierStepPerTick = 0.18;
+        private double curveBowDirection = 1.0;
+
+        // Медленный фовеальный дрейф внутри выбранного мультипоинта (процесс Орнштейна-Уленбека)
         private double fovealDriftX = 0.0;
         private double fovealDriftY = 0.0;
         private double fovealDriftZ = 0.0;
 
-        // Плавная интерполяция при саккадическом перебросе взгляда между зонами
-        private double currentNormX = 0.0;
-        private double currentNormY = 0.76;
-        private double currentNormZ = 0.0;
+        private int trackedTargetId = -1;
 
-        AnatomicalHitboxScanner(Random random) {
+        CurvedMultipointHitboxScanner(Random random, BiomechanicalConfig config) {
             this.random = random;
+            this.config = config;
         }
 
         void reset() {
-            this.activeZoneIndex = 0;
-            this.fixationTicksRemaining = 0;
+            this.activeNodeIndex = 0;
+            this.holdTicksRemaining = 0;
+            this.bezierStartNorm = new Vec3(0.0, 0.22, 0.30);
+            this.bezierControlNorm = new Vec3(0.05, 0.26, 0.38);
+            this.bezierEndNorm = new Vec3(0.0, 0.22, 0.30);
+            this.bezierProgress = 1.0;
+            this.bezierStepPerTick = 0.18;
+            this.curveBowDirection = 1.0;
             this.fovealDriftX = 0.0;
             this.fovealDriftY = 0.0;
             this.fovealDriftZ = 0.0;
-            this.currentNormX = 0.0;
-            this.currentNormY = 0.76;
-            this.currentNormZ = 0.0;
+            this.trackedTargetId = -1;
         }
 
-        Vec3 computeAnatomicalAimPoint(LocalPlayer player, Entity target, AABB perceivedBox,
-                                       int ticksSinceAttack, boolean drainActive,
-                                       CognitiveFatigueAndArousal cognitive) {
-            if (this.fixationTicksRemaining <= 0) {
-                selectNextAnatomicalZone(player, target, drainActive);
-                this.fixationTicksRemaining = 7 + this.random.nextInt(10); // 350-800 мс фиксации взгляда
+        Vec3 computeCurvedMultipointAim(LocalPlayer player, Entity target, AABB perceivedBox,
+                                        float currentYaw, float currentPitch,
+                                        int ticksSinceAttack, boolean drainActive,
+                                        CognitiveFatigueAndArousal cognitive) {
+            Vec3 eyePos = player.getEyePosition();
+            Vec3 boxCenter = new Vec3(
+                    (perceivedBox.minX + perceivedBox.maxX) * 0.5,
+                    perceivedBox.minY + (perceivedBox.maxY - perceivedBox.minY) * 0.52,
+                    (perceivedBox.minZ + perceivedBox.maxZ) * 0.5
+            );
+
+            // Направление от цели к игроку в горизонтальной плоскости, чтобы мультипоинты
+            // всегда располагались на обращённой к игроку полусфере тела
+            Vec3 toPlayerHoriz = new Vec3(eyePos.x - boxCenter.x, 0.0, eyePos.z - boxCenter.z);
+            double facingYawRad = toPlayerHoriz.lengthSqr() > 1.0E-6
+                    ? Math.atan2(toPlayerHoriz.z, toPlayerHoriz.x)
+                    : 0.0;
+
+            if (target.getId() != this.trackedTargetId) {
+                this.trackedTargetId = target.getId();
+                this.holdTicksRemaining = 0;
+                this.bezierProgress = 1.0;
+            }
+
+            // Переоценка мультипоинта: при истечении окна фиксации или при сильном уходе точки с линии взгляда
+            if (this.holdTicksRemaining <= 0 || drainActive && this.holdTicksRemaining == 3) {
+                int chosenNode = selectBestCurvedMultipoint(
+                        eyePos,
+                        perceivedBox,
+                        facingYawRad,
+                        currentYaw,
+                        currentPitch,
+                        drainActive
+                );
+                if (chosenNode != this.activeNodeIndex || this.bezierProgress >= 1.0) {
+                    launchCurvedBezierTransition(chosenNode, facingYawRad, drainActive);
+                }
+                this.activeNodeIndex = chosenNode;
+                this.holdTicksRemaining = drainActive
+                        ? (4 + this.random.nextInt(5))
+                        : (7 + this.random.nextInt(9));
             } else {
-                this.fixationTicksRemaining--;
+                this.holdTicksRemaining--;
             }
 
-            double[] zone = ANATOMICAL_ZONES[this.activeZoneIndex];
-            double targetNormX = zone[0];
-            double targetNormY = zone[1];
-            double targetNormZ = zone[2];
+            // Обновляем конечный узел в локальной системе координат, ориентированной на игрока
+            Vec3 liveEndNorm = nodeToLocalNormalized(this.activeNodeIndex, facingYawRad, drainActive);
+            this.bezierEndNorm = this.bezierEndNorm.lerp(liveEndNorm, 0.35);
 
-            // Коррекция высоты прицеливания по разнице высот (high-ground / low-ground)
-            double eyeDiffY = player.getEyePosition().y - (perceivedBox.minY + (perceivedBox.maxY - perceivedBox.minY) * 0.75);
-            if (eyeDiffY > 0.65) {
-                targetNormY = Math.min(0.89, targetNormY + 0.07);
-            } else if (eyeDiffY < -0.65) {
-                targetNormY = Math.max(0.52, targetNormY - 0.11);
+            // Продвигаем параметр кривой Безье с плавным синусоидальным замедлением на концах
+            if (this.bezierProgress < 1.0) {
+                double speedScale = (ticksSinceAttack <= 2) ? 0.45 : 1.0;
+                this.bezierProgress = Math.min(1.0, this.bezierProgress + this.bezierStepPerTick * speedScale);
             }
 
-            // В режиме дренажа VL-буфера смещаем якорь ближе к боковой границе хитбокса
-            if (drainActive) {
-                targetNormX *= 1.48;
-                targetNormZ *= 1.48;
-            }
+            // Косинусный smoothstep s(t) = 0.5 * (1 - cos(pi * t)) устраняет угловые изломы при старте и финише дуги
+            double s = 0.5 * (1.0 - Math.cos(Math.PI * this.bezierProgress));
+            double oneMinusS = 1.0 - s;
 
-            // Саккадическая скорость перехода к новому якорю
-            double saccadeAlpha = (ticksSinceAttack <= 2) ? 0.14 : 0.34;
-            this.currentNormX += (targetNormX - this.currentNormX) * saccadeAlpha;
-            this.currentNormY += (targetNormY - this.currentNormY) * saccadeAlpha;
-            this.currentNormZ += (targetNormZ - this.currentNormZ) * saccadeAlpha;
+            // Квадратичная кривая Безье B(s) = (1-s)^2 * P0 + 2(1-s)s * P_ctrl + s^2 * P1
+            Vec3 curvedNorm = this.bezierStartNorm.scale(oneMinusS * oneMinusS)
+                    .add(this.bezierControlNorm.scale(2.0 * oneMinusS * s))
+                    .add(this.bezierEndNorm.scale(s * s));
 
-            // Микродрейф фовеального пятна (Ornstein-Uhlenbeck)
-            double driftSigma = 0.028 * (1.0 + 0.45 * cognitive.getFatigueLevel());
+            // Накладываем мягкий фовеальный микродрейф Орнштейна-Уленбека
+            double driftSigma = 0.026 * (1.0 + 0.42 * cognitive.getFatigueLevel());
             this.fovealDriftX = stepOU(this.fovealDriftX, 0.15, driftSigma);
             this.fovealDriftY = stepOU(this.fovealDriftY, 0.13, driftSigma * 0.85);
             this.fovealDriftZ = stepOU(this.fovealDriftZ, 0.15, driftSigma);
 
-            double widthX = perceivedBox.maxX - perceivedBox.minX;
-            double heightY = perceivedBox.maxY - perceivedBox.minY;
-            double widthZ = perceivedBox.maxZ - perceivedBox.minZ;
+            double halfX = (perceivedBox.maxX - perceivedBox.minX) * 0.5;
+            double halfY = (perceivedBox.maxY - perceivedBox.minY) * 0.5;
+            double halfZ = (perceivedBox.maxZ - perceivedBox.minZ) * 0.5;
 
-            double centerX = (perceivedBox.minX + perceivedBox.maxX) * 0.5;
-            double centerZ = (perceivedBox.minZ + perceivedBox.maxZ) * 0.5;
+            // Ограничиваем итоговую точку гладкой эллипсоидальной оболочкой внутри AABB (без острых углов!)
+            double nx = Mth.clamp(curvedNorm.x + this.fovealDriftX, -0.84, 0.84);
+            double ny = Mth.clamp(curvedNorm.y + this.fovealDriftY, -0.62, 0.82);
+            double nz = Mth.clamp(curvedNorm.z + this.fovealDriftZ, -0.84, 0.84);
 
-            double finalX = centerX + Mth.clamp(this.currentNormX + this.fovealDriftX, -0.44, 0.44) * widthX;
-            double finalY = perceivedBox.minY + Mth.clamp(this.currentNormY + this.fovealDriftY, 0.35, 0.92) * heightY;
-            double finalZ = centerZ + Mth.clamp(this.currentNormZ + this.fovealDriftZ, -0.44, 0.44) * widthZ;
+            // Радиальное сжатие на углах (проекция куба на суперэллипсоид степени 2.4)
+            double radialNorm = Math.pow(Math.abs(nx), 2.4) + Math.pow(Math.abs(nz), 2.4);
+            if (radialNorm > 0.72) {
+                double shrink = Math.pow(0.72 / radialNorm, 1.0 / 2.4);
+                nx *= shrink;
+                nz *= shrink;
+            }
 
-            return new Vec3(finalX, finalY, finalZ);
+            return new Vec3(
+                    boxCenter.x + nx * halfX,
+                    boxCenter.y + ny * halfY,
+                    boxCenter.z + nz * halfZ
+            );
         }
 
         void onHitLanded() {
-            // После попадания взгляд часто перескакивает на соседнюю точку тела
-            if (this.random.nextFloat() < 0.45F) {
-                this.fixationTicksRemaining = 0;
+            // После попадания взгляд с вероятностью 42% перекатывается по кривой на соседний узел
+            if (this.random.nextFloat() < 0.42F) {
+                this.holdTicksRemaining = 0;
             }
         }
 
         void onSwingMissed() {
-            // После промаха игрок корректирует точку прицеливания ближе к центру груди
-            this.activeZoneIndex = 0;
-            this.fixationTicksRemaining = 5 + this.random.nextInt(5);
+            // После промаха мягко возвращаем фокус на центральный узел грудины по кривой Безье
+            this.holdTicksRemaining = 0;
+            this.activeNodeIndex = 0;
         }
 
-        private void selectNextAnatomicalZone(LocalPlayer player, Entity target, boolean drainActive) {
-            if (drainActive) {
-                // В окне дренажа чаще выбираем периферийные зоны (ключицы/плечи)
-                int[] edgeZones = {1, 2, 5, 6};
-                this.activeZoneIndex = edgeZones[this.random.nextInt(edgeZones.length)];
-                return;
+        private int selectBestCurvedMultipoint(Vec3 eyePos, AABB box, double facingYawRad,
+                                               float currentYaw, float currentPitch, boolean drainActive) {
+            double halfX = (box.maxX - box.minX) * 0.5;
+            double halfY = (box.maxY - box.minY) * 0.5;
+            double halfZ = (box.maxZ - box.minZ) * 0.5;
+            Vec3 center = new Vec3(
+                    (box.minX + box.maxX) * 0.5,
+                    box.minY + halfY * 1.04,
+                    (box.minZ + box.maxZ) * 0.5
+            );
+
+            double eyeDeltaY = eyePos.y - center.y;
+            int bestIndex = 0;
+            double bestScore = -1.0E9;
+
+            for (int i = 0; i < ELLIPSOID_NODES.length; i++) {
+                Vec3 norm = nodeToLocalNormalized(i, facingYawRad, drainActive);
+                Vec3 worldPt = new Vec3(
+                        center.x + norm.x * halfX,
+                        center.y + norm.y * halfY,
+                        center.z + norm.z * halfZ
+                );
+
+                Vec3 toPt = worldPt.subtract(eyePos);
+                double dist = toPt.length();
+                double horiz = Math.hypot(toPt.x, toPt.z);
+                float ptYaw = (float) (Math.toDegrees(Math.atan2(toPt.z, toPt.x)) - 90.0);
+                float ptPitch = (float) (-Math.toDegrees(Math.atan2(toPt.y, horiz)));
+
+                double angularDist = Math.hypot(
+                        Mth.wrapDegrees(ptYaw - currentYaw),
+                        ptPitch - currentPitch
+                );
+
+                double baseWeight = ELLIPSOID_NODES[i][3];
+
+                // В режиме дренажа VL-буфера повышаем приоритет фланговых и плечевых мультипоинтов
+                if (drainActive && (i == 5 || i == 6 || i == 9 || i == 10)) {
+                    baseWeight += 0.42;
+                }
+
+                // Учёт перепада высот (high-ground / low-ground)
+                if (eyeDeltaY > 0.7 && (i == 4 || i == 11)) {
+                    baseWeight += 0.25;
+                } else if (eyeDeltaY < -0.7 && (i == 3 || i == 12)) {
+                    baseWeight += 0.25;
+                }
+
+                // Человеческий принцип наименьшего движения: ближе к текущему прицелу -> выше оценка
+                double angularPenalty = angularDist * 0.035;
+                // Лёгкое предпочтение точек, находящихся ближе по дистанции (удобно на краю reach)
+                double reachBonus = -dist * 0.14;
+                // Гистерезис текущего активного узла, чтобы прицел не метался между равноценными точками
+                double hysteresisBonus = (i == this.activeNodeIndex && !drainActive) ? 0.18 : 0.0;
+                // Стохастическая вариативность выбора человека
+                double humanJitter = this.random.nextGaussian() * 0.16;
+
+                double score = baseWeight - angularPenalty + reachBonus + hysteresisBonus + humanJitter;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestIndex = i;
+                }
             }
 
-            double roll = this.random.nextDouble();
-            if (roll < 0.36) {
-                this.activeZoneIndex = 0; // Грудина
-            } else if (roll < 0.52) {
-                this.activeZoneIndex = 1; // Левая ключица
-            } else if (roll < 0.68) {
-                this.activeZoneIndex = 2; // Правая ключица
-            } else if (roll < 0.80) {
-                this.activeZoneIndex = 3; // Шея/подбородок
-            } else if (roll < 0.90) {
-                this.activeZoneIndex = 4; // Солнечное сплетение
-            } else {
-                this.activeZoneIndex = this.random.nextBoolean() ? 5 : 6; // Плечи
+            return bestIndex;
+        }
+
+        private void launchCurvedBezierTransition(int nextNodeIndex, double facingYawRad, boolean drainActive) {
+            // Текущая точка на кривой становится новым стартом
+            double s = 0.5 * (1.0 - Math.cos(Math.PI * this.bezierProgress));
+            double oneMinusS = 1.0 - s;
+            Vec3 currentPosNorm = this.bezierStartNorm.scale(oneMinusS * oneMinusS)
+                    .add(this.bezierControlNorm.scale(2.0 * oneMinusS * s))
+                    .add(this.bezierEndNorm.scale(s * s));
+
+            Vec3 nextEndNorm = nodeToLocalNormalized(nextNodeIndex, facingYawRad, drainActive);
+            Vec3 mid = currentPosNorm.add(nextEndNorm).scale(0.5);
+            Vec3 chord = nextEndNorm.subtract(currentPosNorm);
+            double chordLen = chord.length();
+
+            // Чередуем направление выпуклости дуги, имитируя естественный мах кисти
+            if (this.random.nextFloat() < 0.65F) {
+                this.curveBowDirection = -this.curveBowDirection;
             }
+
+            // Перпендикуляр в горизонтальной плоскости + лёгкий вертикальный прогиб дуги
+            Vec3 radialOut = new Vec3(Math.cos(facingYawRad), 0.0, Math.sin(facingYawRad));
+            Vec3 tangentSide = new Vec3(-Math.sin(facingYawRad), 0.0, Math.cos(facingYawRad));
+
+            double arcMagnitude = this.config.multipointCurveArcFactor * (0.14 + chordLen * 0.45);
+            Vec3 controlOffset = radialOut.scale(arcMagnitude * 0.65)
+                    .add(tangentSide.scale(this.curveBowDirection * arcMagnitude * 0.55))
+                    .add(0.0, (this.random.nextBoolean() ? 1.0 : -0.7) * arcMagnitude * 0.35, 0.0);
+
+            this.bezierStartNorm = currentPosNorm;
+            this.bezierEndNorm = nextEndNorm;
+            this.bezierControlNorm = mid.add(controlOffset);
+            this.bezierProgress = 0.0;
+            this.bezierStepPerTick = 0.14 + this.random.nextDouble() * 0.11; // 5-7 тиков на плавный перекат
+        }
+
+        private Vec3 nodeToLocalNormalized(int nodeIndex, double facingYawRad, boolean drainActive) {
+            double[] node = ELLIPSOID_NODES[Mth.clamp(nodeIndex, 0, ELLIPSOID_NODES.length - 1)];
+            double azimuth = node[0];
+            double elevation = node[1];
+            double radial = node[2] * (drainActive ? 1.12 : 0.94);
+
+            // Угол в мировой горизонтальной плоскости на поверхности эллипсоида, обращённой к игроку
+            double worldAngle = facingYawRad + azimuth;
+            double nx = Math.cos(worldAngle) * radial * Math.cos(elevation * 0.65);
+            double nz = Math.sin(worldAngle) * radial * Math.cos(elevation * 0.65);
+            double ny = elevation;
+
+            return new Vec3(nx, ny, nz);
         }
 
         private double stepOU(double val, double theta, double sigma) {
@@ -673,8 +839,8 @@ public class KoprotRotation {
         }
     }
 
- // =========================================================================
-    // 5. ДВУХКОНТУРНАЯ МОДЕЛЬ «ПРЕДПЛЕЧЬЕ + КИСТЬ» (MINIMUM-JERK + ДУГА КИСТИ)
+    // =========================================================================
+    // 5. ДВУХКОНТУРНАЯ ТРИГОНОМЕТРИЧЕСКАЯ МОДЕЛЬ «ПРЕДПЛЕЧЬЕ + КИСТЬ»
     // =========================================================================
 
     private static final class MotorStepOutput {
@@ -687,6 +853,16 @@ public class KoprotRotation {
         }
     }
 
+    /**
+     * Использует тригонометрическое профилирование траектории:
+     * 1) Фазово-модулированный синус phi(u) = pi*u + beta*sin(pi*u): смещает пик скорости
+     *    в первую треть флика и растягивает фазу мягкого торможения у цели;
+     * 2) Ортогональная тригонометрическая дуга delta_perp = kappa * E * sin(pi*u) * [cos(alpha) + sin(alpha)*sin(2*pi*u)]:
+     *    искривляет прямолинейный вектор ошибки в C-образную или S-образную кривую с дрейфующей
+     *    кривизной kappa_t (OU-процесс, исключающий спектральную периодичность);
+     * 3) Сферическая компенсация cos(pitch): корректирует горизонтальную угловую скорость при
+     *    прыжках и боях на перепадах высот.
+     */
     private static final class DualActuatorMotorModel {
         private final Random random;
         private final BiomechanicalConfig config;
@@ -699,8 +875,13 @@ public class KoprotRotation {
         private double wristVelYaw = 0.0;
         private double wristVelPitch = 0.0;
 
-        // Плавная модуляция жёсткости (предотвращает ступенчатые скачки accel_yaw)
+        // Плавная модуляция жёсткости
         private double smoothedStiffnessScale = 1.0;
+
+        // Непериодические OU-параметры тригонометрической дуги траектории
+        private double ouCurvatureKappa = 0.12;
+        private double ouCurveShapeAlpha = 0.45;
+        private double ouSkewBeta = 0.34;
 
         DualActuatorMotorModel(Random random, BiomechanicalConfig config) {
             this.random = random;
@@ -713,26 +894,76 @@ public class KoprotRotation {
             this.wristVelYaw = 0.0;
             this.wristVelPitch = 0.0;
             this.smoothedStiffnessScale = 1.0;
+            this.ouCurvatureKappa = (this.random.nextBoolean() ? 1.0 : -1.0) * this.config.gripProfile.orthogonalArcBase;
+            this.ouCurveShapeAlpha = this.random.nextDouble() * Math.PI * 0.5;
+            this.ouSkewBeta = this.config.velocitySkewBeta;
         }
 
-        MotorStepOutput step(double errorYaw, double errorPitch, int ticksSinceAttack,
-                             boolean drainActive, double gripTension,
+        void onImpulseEvent() {
+            // После удара/свинга допускаем мягкую смену кривизны для следующего флика
+            if (this.random.nextFloat() < 0.45F) {
+                this.ouCurvatureKappa = -this.ouCurvatureKappa * (0.75 + 0.5 * this.random.nextDouble());
+            }
+        }
+
+        MotorStepOutput step(double rawErrorYaw, double rawErrorPitch, float currentPitchDeg,
+                             int ticksSinceAttack, boolean drainActive, double gripTension,
                              CognitiveFatigueAndArousal cognitive,
                              NeuromuscularTremorSynthesizer tremor) {
-            double totalError = Math.hypot(errorYaw, errorPitch);
+            double rawTotalError = Math.hypot(rawErrorYaw, rawErrorPitch);
 
-            // Разделение ошибки между предплечьем (доминирует при > 16°) и кистью (доминирует при < 14°)
+            // Обновляем OU-параметры кривизны траектории (без фиксированной частоты!)
+            double targetKappa = Math.signum(this.ouCurvatureKappa == 0.0 ? 1.0 : this.ouCurvatureKappa)
+                    * this.config.gripProfile.orthogonalArcBase;
+            this.ouCurvatureKappa = stepOU(this.ouCurvatureKappa - targetKappa, 0.14, 0.045) + targetKappa;
+            this.ouCurvatureKappa = Mth.clamp(
+                    this.ouCurvatureKappa,
+                    -this.config.maxOrthogonalCurvature,
+                    this.config.maxOrthogonalCurvature
+            );
+            this.ouCurveShapeAlpha = stepOU(this.ouCurveShapeAlpha, 0.12, 0.18);
+            this.ouSkewBeta = Mth.clamp(
+                    stepOU(this.ouSkewBeta - this.config.velocitySkewBeta, 0.18, 0.04) + this.config.velocitySkewBeta,
+                    0.18,
+                    0.46
+            );
+
+            // Нормированный прогресс пути u in [0.06, 0.94]
+            double u = Mth.clamp(rawTotalError / this.config.baseReferenceErrorDeg, 0.06, 0.94);
+
+            // 1. Ортогональное тригонометрическое искривление траектории (C-дуга + S-волна)
+            // В начале (u -> 1) и в точке попадания (u -> 0) sin(pi * u) -> 0,
+            // поэтому кривая всегда точно сходится в цель, но в полёте идёт по естественной дуге.
+            double effectiveErrorYaw = rawErrorYaw;
+            double effectiveErrorPitch = rawErrorPitch;
+            if (rawTotalError > 1.2) {
+                double invLen = 1.0 / rawTotalError;
+                double normalYaw = -rawErrorPitch * invLen;
+                double normalPitch = rawErrorYaw * invLen;
+
+                double archEnvelope = Math.sin(Math.PI * u);
+                double shapeBlend = Math.cos(this.ouCurveShapeAlpha)
+                        + 0.65 * Math.sin(this.ouCurveShapeAlpha) * Math.sin(2.0 * Math.PI * u);
+                double orthogonalDeflection = this.ouCurvatureKappa * rawTotalError * archEnvelope * shapeBlend;
+
+                effectiveErrorYaw += normalYaw * orthogonalDeflection;
+                effectiveErrorPitch += normalPitch * orthogonalDeflection;
+            }
+
+            double totalError = Math.hypot(effectiveErrorYaw, effectiveErrorPitch);
+
+            // Разделение нагрузки между предплечьем (макро > 16°) и кистью (микро < 14°)
             double forearmShare = Mth.clamp((totalError - 6.0) / 28.0, 0.18, 0.85);
             double wristShare = 1.0 - forearmShare;
 
-            // Колоколообразная огибающая скорости Minimum-Jerk: sin(pi * normError)
-            double normError = Mth.clamp(totalError / this.config.baseReferenceErrorDeg, 0.07, 0.93);
-            double minimumJerkBell = Math.sin(Math.PI * normError);
+            // 2. Асимметричная фазово-модулированная синусоидальная огибающая скорости:
+            // phi(u) = pi * u + beta * sin(pi * u)
+            double modulatedPhase = Math.PI * u + this.ouSkewBeta * Math.sin(Math.PI * u);
+            double asymmetricBell = Math.max(0.08, Math.sin(modulatedPhase));
 
-            // Целевой коэффициент жёсткости с учётом фазы после удара (follow-through) и дренажа VL
+            // Целевой коэффициент жёсткости (follow-through на тиках +1..+4 и дренаж VL)
             double targetStiffness = 1.0;
             if (ticksSinceAttack >= 1 && ticksSinceAttack <= 4) {
-                // Плавное ослабление возврата после удара (инерционный пронос кисти)
                 targetStiffness *= (0.42 + 0.12 * ticksSinceAttack);
             }
             if (drainActive) {
@@ -741,40 +972,45 @@ public class KoprotRotation {
             targetStiffness *= (1.0 - 0.18 * cognitive.getFatigueLevel());
             targetStiffness *= (1.0 + 0.10 * gripTension);
 
-            // Экспоненциальное сглаживание самой жёсткости, чтобы 2-я производная accel_yaw была гладкой
             this.smoothedStiffnessScale += (targetStiffness - this.smoothedStiffnessScale) * 0.42;
 
+            // 3. Сферическая компенсация угла тангажа cos(pitch):
+            // На высоте/в прыжке параллели сферы сужаются пропорционально cos(pitch).
+            double pitchRad = Math.toRadians(currentPitchDeg);
+            double cosPitch = Math.max(0.45, Math.cos(pitchRad));
+            double sphericalYawScale = 1.0 + 0.55 * ((1.0 / cosPitch) - 1.0);
+
             // Параметры контура предплечья
-            double omegaForearmYaw = (0.24 + 0.34 * minimumJerkBell)
-                    * this.config.gripProfile.forearmGain * this.smoothedStiffnessScale;
-            double omegaForearmPitch = (0.20 + 0.28 * minimumJerkBell)
+            double omegaForearmYaw = (0.24 + 0.34 * asymmetricBell)
+                    * this.config.gripProfile.forearmGain * this.smoothedStiffnessScale * sphericalYawScale;
+            double omegaForearmPitch = (0.20 + 0.28 * asymmetricBell)
                     * this.config.gripProfile.forearmGain * this.smoothedStiffnessScale;
             double zetaForearm = 0.96;
 
             // Параметры контура кисти
-            double omegaWristYaw = (0.42 + 0.38 * minimumJerkBell)
+            double omegaWristYaw = (0.42 + 0.38 * asymmetricBell)
+                    * this.config.gripProfile.wristGain * this.smoothedStiffnessScale * sphericalYawScale;
+            double omegaWristPitch = (0.36 + 0.32 * asymmetricBell)
                     * this.config.gripProfile.wristGain * this.smoothedStiffnessScale;
-            double omegaWristPitch = (0.36 + 0.32 * minimumJerkBell)
-                    * this.config.gripProfile.wristGain * this.smoothedStiffnessScale;
-            double zetaWrist = 0.91; // Лёгкий естественный перелёт кисти при быстрой доводке
+            double zetaWrist = 0.91;
 
             // Ускорения контура предплечья
-            double errForearmYaw = errorYaw * forearmShare;
-            double errForearmPitch = errorPitch * forearmShare;
+            double errForearmYaw = effectiveErrorYaw * forearmShare;
+            double errForearmPitch = effectiveErrorPitch * forearmShare;
             double accForearmYaw = (omegaForearmYaw * omegaForearmYaw * errForearmYaw)
                     - (2.0 * zetaForearm * omegaForearmYaw * this.forearmVelYaw);
             double accForearmPitch = (omegaForearmPitch * omegaForearmPitch * errForearmPitch)
                     - (2.0 * zetaForearm * omegaForearmPitch * this.forearmVelPitch);
 
             // Ускорения контура кисти
-            double errWristYaw = errorYaw * wristShare;
-            double errWristPitch = errorPitch * wristShare;
+            double errWristYaw = effectiveErrorYaw * wristShare;
+            double errWristPitch = effectiveErrorPitch * wristShare;
             double accWristYaw = (omegaWristYaw * omegaWristYaw * errWristYaw)
                     - (2.0 * zetaWrist * omegaWristYaw * this.wristVelYaw);
             double accWristPitch = (omegaWristPitch * omegaWristPitch * errWristPitch)
                     - (2.0 * zetaWrist * omegaWristPitch * this.wristVelPitch);
 
-            // Сигнал-зависимый моторный шум (Закон Харриса-Волперта: дисперсия ~ величине усилия)
+            // Сигнал-зависимый моторный шум (Закон Харриса-Волперта)
             double effortYaw = Math.abs(accForearmYaw + accWristYaw);
             double effortPitch = Math.abs(accForearmPitch + accWristPitch);
             double motorNoiseYaw = this.random.nextGaussian()
@@ -791,8 +1027,8 @@ public class KoprotRotation {
             double combinedPitch = this.forearmVelPitch + this.wristVelPitch + tremor.getPitchTremor();
 
             // Анатомическая дуга кисти: горизонтальный поворот yaw индуцирует лёгкий изгиб по pitch
-            double wristArcPitch = -Math.abs(combinedYaw) * Math.signum(combinedYaw)
-                    * this.config.gripProfile.wristArcCurvature * Math.sin(minimumJerkBell * Math.PI * 0.5);
+            double wristArcPitch = -combinedYaw
+                    * this.config.gripProfile.wristArcCurvature * Math.sin(asymmetricBell * Math.PI * 0.5);
             combinedPitch += wristArcPitch;
 
             combinedYaw = Mth.clamp(combinedYaw, -this.config.maxYawSpeedDegPerTick, this.config.maxYawSpeedDegPerTick);
@@ -816,23 +1052,25 @@ public class KoprotRotation {
         double getCombinedYawVelocity() {
             return this.forearmVelYaw + this.wristVelYaw;
         }
+
+        private double stepOU(double current, double theta, double sigma) {
+            double decay = Math.exp(-theta);
+            double diff = sigma * Math.sqrt((1.0 - decay * decay) / (2.0 * theta));
+            return current * decay + diff * this.random.nextGaussian();
+        }
     }
-   // =========================================================================
+
+    // =========================================================================
     // 6. МНОГОПОЛОСНЫЙ НЕЙРОМЫШЕЧНЫЙ ТРЕМОР (ОРНШТЕЙН-УЛЕНБЕК + ГАРМОНИКА 9 ГЦ)
     // =========================================================================
 
     private static final class NeuromuscularTremorSynthesizer {
         private final Random random;
 
-        // Полоса 1: медленный постуральный дрейф (1.5 - 3 Гц)
         private double slowDriftYaw = 0.0;
         private double slowDriftPitch = 0.0;
-
-        // Полоса 2: быстрый физиологический тремор (8 - 11 Гц)
         private double fastTremorYaw = 0.0;
         private double fastTremorPitch = 0.0;
-
-        // Фаза осциллятора альфа-ритма (8-12 Гц)
         private double tremorPhaseRad = 0.0;
         private double tremorFreqHz = 9.4;
 
@@ -850,13 +1088,11 @@ public class KoprotRotation {
         }
 
         void step(double gripTension, double fatigueLevel) {
-            // Дрейф частоты физиологического тремора в диапазоне 8.2 - 11.2 Гц
             this.tremorFreqHz = Mth.clamp(
                     this.tremorFreqHz + this.random.nextGaussian() * 0.18,
                     8.2,
                     11.2
             );
-            // Шаг фазы за 1 тик (0.05 сек)
             this.tremorPhaseRad += 2.0 * Math.PI * this.tremorFreqHz * 0.05;
             if (this.tremorPhaseRad > Math.PI * 2.0) {
                 this.tremorPhaseRad -= Math.PI * 2.0;
@@ -870,7 +1106,6 @@ public class KoprotRotation {
             double sharedBurst = this.random.nextGaussian();
             this.fastTremorYaw = stepOU(this.fastTremorYaw, 0.78, 0.14 * amplitudeScale)
                     + Math.sin(this.tremorPhaseRad) * 0.035 * amplitudeScale;
-            // Кросс-корреляция между yaw и pitch (~22%) за счёт общего мышечного пучка предплечья
             this.fastTremorPitch = stepOU(this.fastTremorPitch, 0.80, 0.11 * amplitudeScale)
                     + Math.cos(this.tremorPhaseRad * 0.97) * 0.028 * amplitudeScale
                     + sharedBurst * 0.022 * amplitudeScale;
@@ -905,7 +1140,6 @@ public class KoprotRotation {
         private double pendingImpulseYaw = 0.0;
         private double pendingImpulsePitch = 0.0;
 
-        // Вторичная волна возврата кисти после клика (тики +1..+3)
         private double recoilReturnYaw = 0.0;
         private double recoilReturnPitch = 0.0;
 
@@ -933,13 +1167,12 @@ public class KoprotRotation {
         void tick(LocalPlayer player, int ticksSinceAttack) {
             double targetTension = this.preClickTension ? 0.78 : 0.25;
             if (ticksSinceAttack <= 2) {
-                targetTension = 0.95; // Пик сжатия мыши в момент удара
+                targetTension = 0.95;
             } else if (ticksSinceAttack <= 6) {
-                targetTension = 0.45; // Постепенное расслабление пальца после отпускания ЛКМ
+                targetTension = 0.45;
             }
             this.gripTension += (targetTension - this.gripTension) * 0.35;
 
-            // Реакция вздрагивания при получении урона от противника (hurtTime spike)
             int currentHurtTime = player.hurtTime;
             if (currentHurtTime > this.lastObservedHurtTime && currentHurtTime >= 8) {
                 double flinchYaw = this.random.nextGaussian() * 0.55;
@@ -951,7 +1184,6 @@ public class KoprotRotation {
             }
             this.lastObservedHurtTime = currentHurtTime;
 
-            // Плавный возврат после микро-отдачи от нажатия ЛКМ
             if (Math.abs(this.recoilReturnYaw) > 1.0E-4 || Math.abs(this.recoilReturnPitch) > 1.0E-4) {
                 double stepY = this.recoilReturnYaw * 0.38;
                 double stepP = this.recoilReturnPitch * 0.38;
@@ -963,7 +1195,6 @@ public class KoprotRotation {
         }
 
         void onMouseClickDown(double currentYawVelocity) {
-            // Нажатие ЛКМ указательным пальцем слегка толкает корпус мыши вправо и вниз
             double yawKick = (this.config.clickImpulseYawDeg * (0.6 + 0.8 * this.random.nextDouble()))
                     + Math.signum(currentYawVelocity) * 0.14;
             double pitchKick = this.config.clickImpulsePitchDeg * (0.5 + 0.9 * this.random.nextDouble());
@@ -971,7 +1202,6 @@ public class KoprotRotation {
             this.pendingImpulseYaw += yawKick;
             this.pendingImpulsePitch += pitchKick;
 
-            // Через 1-2 тика кисть частично компенсирует сдвиг от клика
             this.recoilReturnYaw -= yawKick * 0.52;
             this.recoilReturnPitch -= pitchKick * 0.48;
         }
@@ -1023,11 +1253,9 @@ public class KoprotRotation {
 
             if (inCombat) {
                 this.continuousCombatTicks++;
-                // После 15 секунд (300 тиков) непрерывного боя начинает медленно накапливаться утомление
                 if (this.continuousCombatTicks > 300) {
                     this.fatigueLevel = Math.min(1.0, this.fatigueLevel + 0.00085);
                 }
-                // Периодическая 1-2 тиковая микропауза внимания в затяжных дуэлях
                 if (this.continuousCombatTicks > 240 && this.microAttentionLapseTicks == 0
                         && ticksSinceAttack >= 6 && this.random.nextFloat() < 0.006F) {
                     this.microAttentionLapseTicks = 1 + this.random.nextInt(2);
@@ -1074,7 +1302,6 @@ public class KoprotRotation {
         private double remainderYaw = 0.0;
         private double remainderPitch = 0.0;
 
-        // Буфер задержки части импульса между соседними USB-опросами на границе 50 мс тика
         private double usbBoundaryCarryYaw = 0.0;
         private double usbBoundaryCarryPitch = 0.0;
 
@@ -1093,15 +1320,12 @@ public class KoprotRotation {
         QuantizedMouseDelta quantize(double rawDeltaYaw, double rawDeltaPitch, double angularErrorDeg) {
             double gcd = computeMinecraftGcdStep();
 
-            // Джиттер границы тика (1-3% смещения переносится на следующий тик из-за асинхронности USB 1000Hz и 20 TPS)
             double boundaryLeak = 0.015 + this.random.nextDouble() * 0.025;
             double effectiveYaw = rawDeltaYaw * (1.0 - boundaryLeak) + this.usbBoundaryCarryYaw;
             double effectivePitch = rawDeltaPitch * (1.0 - boundaryLeak) + this.usbBoundaryCarryPitch;
             this.usbBoundaryCarryYaw = rawDeltaYaw * boundaryLeak;
             this.usbBoundaryCarryPitch = rawDeltaPitch * boundaryLeak;
 
-            // Статическое трение мыши (stiction): микросдвиги меньше порога страгивания
-            // накапливаются в остатке, а не дёргают камеру на 1 пиксель каждый тик
             double staticThreshold = gcd * this.config.staticFrictionGcdRatio;
             if (angularErrorDeg < 2.5 && Math.abs(effectiveYaw) < staticThreshold) {
                 this.remainderYaw += effectiveYaw;
@@ -1136,7 +1360,8 @@ public class KoprotRotation {
             return f * f * f * 1.2;
         }
     }
-   // =========================================================================
+
+    // =========================================================================
     // 10. ОНЛАЙН-АУДИТОР 32-ТИКОВОГО ОКНА SHARD 2.1 (6 ПРИЗНАКОВ)
     // =========================================================================
 
@@ -1210,13 +1435,6 @@ public class KoprotRotation {
             return this.rollingSuspicionRisk;
         }
 
-        /**
-         * Оценивает инварианты, на которые реагирует Shard 2.1:
-         * - сохранение инерции (follow-through) в тики +1..+4 после атаки
-         * - наличие естественной вертикальной активности pitch при крупных поворотах yaw
-         * - отсутствие мгновенных (0-тиковых) разворотов знака при стрейфах цели
-         * - вариативность ускорений accel_yaw / accel_pitch
-         */
         private void evaluateWindowInvariants() {
             double risk = 0.0;
 
@@ -1228,6 +1446,7 @@ public class KoprotRotation {
             double yawAbsSum = 0.0;
             double pitchAbsSum = 0.0;
             int instantReversalsOnStrafe = 0;
+            int accelSignFlips = 0;
 
             for (int i = 0; i < WINDOW_SIZE; i++) {
                 int idx = (this.writeIdx + i) % WINDOW_SIZE;
@@ -1236,30 +1455,31 @@ public class KoprotRotation {
                 yawAbsSum += dy;
                 pitchAbsSum += dp;
 
+                if (i > 0) {
+                    int prevIdx = (this.writeIdx + i - 1) % WINDOW_SIZE;
+                    if (this.accelYawWin[idx] * this.accelYawWin[prevIdx] < -0.25) {
+                        accelSignFlips++;
+                    }
+                    if (this.strafeReversalWin[idx] && this.deltaYawWin[idx] * this.deltaYawWin[prevIdx] < -1.5) {
+                        instantReversalsOnStrafe++;
+                    }
+                }
+
                 if (this.attackWin[idx]) {
                     attackCount++;
-                    // Оцениваем скорость за 2 тика до удара
                     for (int k = 1; k <= 2 && (i - k) >= 0; k++) {
                         int preIdx = (this.writeIdx + i - k) % WINDOW_SIZE;
                         preHitSpeedSum += Math.abs(this.deltaYawWin[preIdx]);
                     }
-                    // Оцениваем follow-through за 3 тика после удара
                     for (int k = 1; k <= 3 && (i + k) < WINDOW_SIZE; k++) {
                         int postIdx = (this.writeIdx + i + k) % WINDOW_SIZE;
                         postHitSpeedSum += Math.abs(this.deltaYawWin[postIdx]);
                         postHitSamples++;
                     }
                 }
-
-                if (i > 0 && this.strafeReversalWin[idx]) {
-                    int prevIdx = (this.writeIdx + i - 1) % WINDOW_SIZE;
-                    if (this.deltaYawWin[idx] * this.deltaYawWin[prevIdx] < -1.5) {
-                        instantReversalsOnStrafe++;
-                    }
-                }
             }
 
-            // 1. Проверка обрыва скорости после удара (характерно для аим-ботов)
+            // 1. Проверка обрыва скорости после удара
             if (attackCount > 0 && preHitSpeedSum > 2.0 && postHitSamples > 0) {
                 double retentionRatio = (postHitSpeedSum / postHitSamples) / (preHitSpeedSum / (attackCount * 2.0));
                 if (retentionRatio < 0.28) {
@@ -1277,7 +1497,12 @@ public class KoprotRotation {
                 risk += 0.30;
             }
 
-            // 4. Плотность ударов в 1.6-секундном окне
+            // 4. Проверка искусственного пинг-понг джиттера второй производной
+            if (accelSignFlips >= 22) {
+                risk += 0.26;
+            }
+
+            // 5. Плотность ударов в 1.6-секундном окне
             if (attackCount >= 4) {
                 risk += 0.22;
             }
