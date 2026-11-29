@@ -2,10 +2,12 @@ package wtf.onetap.module.combat;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.concurrent.ThreadLocalRandom;
-import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket.Action;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket.Action;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.EquipmentSlot;
@@ -24,6 +26,7 @@ import wtf.onetap.annotation.ModuleInformation;
 import wtf.onetap.combat.AimUtil;
 import wtf.onetap.combat.EntityPrediction;
 import wtf.onetap.combat.ShieldBreaker;
+import wtf.onetap.combat.rotation.KoprotRotation;
 import wtf.onetap.combat.rotation.RotationModes;
 import wtf.onetap.combat.rotation.ShardbetaAuraMode;
 import wtf.onetap.combat.rotation.ShardbetaAuraPipeline;
@@ -60,9 +63,15 @@ public class KillAura extends Module {
    private static final LatencyStats.StateHolder C02 = LatencyStats.getOrCreate("KillAura crit windows");
    private static final LatencyStats.StateHolder C03 = LatencyStats.getOrCreate("KillAura rotation");
    public static LivingEntity livingEntity;
-   private final ModeSetting rotation = new ModeSetting("Ротация", "Vanilla", Onetap.ROTATION_MODES.getModeNames()).build();
+   private final ModeSetting rotation = new ModeSetting("Ротация", "Vanilla", buildRotationModes()).build();
    private final ModeSetting spookyProfile = new ModeSetting("SpookyTime профиль", "3 Баланс", "1 Агрессивная", "2 Рывок", "3 Баланс", "4 Тень", "5 Спокойная")
       .visibleWhen(() -> "SpookyTime".equals(this.rotation.getValue()))
+      .build();
+   private final ModeSetting koprotProfile = new ModeSetting("koprot профиль", "1 Баланс", "1 Баланс", "2 Коготь", "3 Ладонь")
+      .visibleWhen(this::isKoprotRotation)
+      .build();
+   private final BooleanSetting koprotMissSwings = new BooleanSetting("Имитация промахов", true)
+      .visibleWhen(this::isKoprotRotation)
       .build();
    private final FloatSetting hitDistance = new FloatSetting("Дистанция удара", 4.5, 1.0, 7.0, 0.1F).build();
    private final FloatSetting rotationDistance = new FloatSetting("Дистанция ротации", 2.0, 0.0, 6.0, 0.1F).build();
@@ -100,6 +109,8 @@ public class KillAura extends Module {
    private final C9j c9j = new C9j();
    private final TimeHelper timeHelper = new TimeHelper();
    private final ShardbetaRotation shardbetaRotation = new ShardbetaRotation();
+   private final KoprotRotation.BiomechanicalConfig koprotConfig = new KoprotRotation.BiomechanicalConfig();
+   private final KoprotRotation koprotRotation = new KoprotRotation(this.koprotConfig);
    private int value;
    private JsonObject jsonObject;
    private boolean flag;
@@ -130,6 +141,43 @@ public class KillAura extends Module {
    public static boolean flag11;
    private long longValue;
    private static boolean flag12;
+
+   private static String[] buildRotationModes() {
+      LinkedHashSet<String> modes = new LinkedHashSet<>();
+      if (Onetap.ROTATION_MODES != null) {
+         Object raw = Onetap.ROTATION_MODES.getModeNames();
+         if (raw instanceof String[] array) {
+            Collections.addAll(modes, array);
+         } else if (raw instanceof Iterable<?> iterable) {
+            for (Object item : iterable) {
+               if (item != null) {
+                  modes.add(String.valueOf(item));
+               }
+            }
+         }
+      }
+      modes.add("koprot");
+      return modes.toArray(new String[0]);
+   }
+
+   private boolean isKoprotRotation() {
+      return this.isKoprotMode((String)this.rotation.getValue());
+   }
+
+   private boolean isKoprotMode(String modeName) {
+      return modeName != null && modeName.equalsIgnoreCase("koprot");
+   }
+
+   private void syncKoprotProfile() {
+      String selected = (String)this.koprotProfile.getValue();
+      if (selected != null && selected.startsWith("2")) {
+         this.koprotConfig.gripProfile = KoprotRotation.GripProfile.CLAW_AGGRESSIVE;
+      } else if (selected != null && selected.startsWith("3")) {
+         this.koprotConfig.gripProfile = KoprotRotation.GripProfile.PALM_RELAXED;
+      } else {
+         this.koprotConfig.gripProfile = KoprotRotation.GripProfile.HYBRID_BALANCED;
+      }
+   }
 
    public float m_8_float() {
       if ((Boolean)this.visual360.getValue() && this.longValue != 0L) {
@@ -174,6 +222,12 @@ public class KillAura extends Module {
             LivingEntity livingEntity6 = this.livingEntity3;
             this.livingEntity2 = livingEntity6 != null && this.value8 == MinecraftAccess.MINECRAFT.player.tickCount && this.isValidTarget(livingEntity6, floatValue2) ? livingEntity6 : this.findTarget(floatValue2);
             C0.recordSince(longValue2);
+         } else if (this.livingEntity2.distanceToSqr(MinecraftAccess.MINECRAFT.player) > floatValue * floatValue) {
+            // Если текущая цель вне радиуса удара, но рядом появился враг в дистанции атаки — переключаемся на него
+            LivingEntity closerTarget = this.findTarget(floatValue);
+            if (closerTarget != null && closerTarget != this.livingEntity2) {
+               this.livingEntity2 = closerTarget;
+            }
          }
 
          boolean flag14 = this.livingEntity2 != livingEntity5;
@@ -181,8 +235,10 @@ public class KillAura extends Module {
          this.handleChorus();
          if (this.flag3 || this.isOtherAuraBusy()) {
             CombatPlanner.COMBAT_PLANNER.setPlan(null);
+            this.koprotRotation.reset();
             ShardbetaRotationStorage.clear();
          } else if (this.livingEntity2 == null) {
+            this.koprotRotation.reset();
             this.shardbetaRotation.reset();
             ShardbetaRotationStorage.clear();
             if (Onetap.ROTATION_MODES.isFlag()) {
@@ -258,10 +314,21 @@ public class KillAura extends Module {
                CombatPlanner.COMBAT_PLANNER.setPlan(null);
             }
 
+            boolean koprotActive = false;
             if (flag22) {
                long longValue4 = System.nanoTime();
                String text2 = flag13 && this.getElytraResolver() != null ? "Vanilla" : text;
-               if (RotationModes.isShardMode(text2)) {
+               if (this.isKoprotMode(text2)) {
+                  koprotActive = true;
+                  this.syncKoprotProfile();
+                  this.shardbetaRotation.reset();
+                  this.koprotRotation.update(this.livingEntity2);
+                  float koprotYaw = this.koprotRotation.getYaw();
+                  float koprotPitch = this.koprotRotation.getPitch();
+                  ShardbetaRotationStorage.begin(koprotYaw, koprotPitch);
+                  Onetap.ROTATION_MODES.rotateWithSensitivity(new Rotations(koprotYaw, koprotPitch), this.shouldUseClientLook(), 10);
+               } else if (RotationModes.isShardMode(text2)) {
+                  this.koprotRotation.reset();
                   ShardbetaAuraMode shardMode = RotationModes.parseShardMode(text2);
                   ShardbetaAuraPipeline.setMode(shardMode);
                   this.shardbetaRotation.setAggression(shardMode.p.aggression());
@@ -275,12 +342,14 @@ public class KillAura extends Module {
                   ShardbetaRotationStorage.begin(sbRot.yaw(), sbRot.pitch());
                   Onetap.ROTATION_MODES.rotateWithSensitivity(new Rotations(sbRot.yaw(), sbRot.pitch()), this.shouldUseClientLook(), 10);
                } else {
+                  this.koprotRotation.reset();
                   this.shardbetaRotation.reset();
                   ShardbetaRotationStorage.clear();
                   Onetap.ROTATION_MODES.rotateByModeFull(vec32, aABB, text2, this.shouldUseClientLook(), 10, flag21, flag14, floatValue8, this.livingEntity2);
                }
                C03.recordSince(longValue4);
             } else {
+               this.koprotRotation.reset();
                this.shardbetaRotation.reset();
                ShardbetaRotationStorage.clear();
             }
@@ -306,7 +375,9 @@ public class KillAura extends Module {
                         if (flag18) {
                            boolean flag25 = this.shieldBreaker.m_4_boolean(this.getShieldTarget());
                            if (!flag25) {
-                              if (((String)this.sprintReset.getValue()).equals("Легитный") && !C6_f.m_4_boolean()) {
+                              boolean useLegitSprintDrop = ((String)this.sprintReset.getValue()).equals("Легитный")
+                                 || (koprotActive && ((String)this.sprintReset.getValue()).equals("Нету") && (Boolean)this.onlyCrits.getValue());
+                              if (useLegitSprintDrop && !C6_f.m_4_boolean()) {
                                  boolean flag26 = this.value >= Math.max(0, value12 - 1) && isCooldownReady(MinecraftAccess.MINECRAFT.player.getAttackStrengthScale(1.5F), flag19);
                                  if ((this.flag7 || flag26) && this.m_7_c_boolean()) {
                                     return;
@@ -335,6 +406,28 @@ public class KillAura extends Module {
                               }
 
                               if ((packetCriticals == null || !packetCriticals.m_3_boolean()) && C6_f.m_2_boolean(this.livingEntity2)) {
+                                 return;
+                              }
+                           }
+
+                           // Биомеханическая проверка прицела и дренаж VL-буфера для режима koprot
+                           if (koprotActive) {
+                              boolean crosshairOnTarget = this.koprotRotation.isCrosshairOnTarget(this.livingEntity2, floatValue4);
+                              if (!crosshairOnTarget) {
+                                 if ((Boolean)this.koprotMissSwings.getValue()
+                                    && !flag25
+                                    && this.koprotRotation.isBufferDrainActive()
+                                    && this.value2 != MinecraftAccess.MINECRAFT.player.tickCount
+                                    && (!(Boolean)this.dontHitWhileEating.getValue() || !MinecraftAccess.MINECRAFT.player.isUsingItem())
+                                    && ThreadLocalRandom.current().nextFloat() < 0.12F) {
+                                    MinecraftAccess.MINECRAFT.player.swing(InteractionHand.MAIN_HAND);
+                                    this.koprotRotation.notifyAttackSwingMiss();
+                                    this.value = 0;
+                                 }
+                                 return;
+                              }
+
+                              if (!flag25 && this.koprotRotation.shouldJitterAttackTick()) {
                                  return;
                               }
                            }
@@ -442,6 +535,11 @@ public class KillAura extends Module {
    }
 
    private void m_6(boolean flag13, boolean flag14, boolean flag15, boolean flag16, float floatValue, AABB aABB, float floatValue2) {
+      boolean koprotActive = this.isKoprotRotation() && !(flag13 && this.getElytraResolver() != null);
+      if (koprotActive && !this.koprotRotation.isCrosshairOnTarget(this.livingEntity2, floatValue2)) {
+         return;
+      }
+
       AABB aABB2 = flag14 ? this.livingEntity2.getBoundingBox() : aABB;
       if (flag15) {
          Rotations rotations2 = Onetap.ROTATION_MODES.toRotations();
@@ -459,14 +557,17 @@ public class KillAura extends Module {
          if (!(Boolean)this.dontHitThroughEntities.getValue() || !AimUtil.m_5(Onetap.ROTATION_MODES.toRotations(), floatValue2, aABB2, this.livingEntity2)) {
             if ((Boolean)this.hitThroughBlocks.getValue() || !AimUtil.m_6(Onetap.ROTATION_MODES.toRotations(), floatValue2, aABB2)) {
                Player player = this.shieldBreaker.m_4_boolean(this.getShieldTarget()) ? this.getShieldTarget() : null;
-               if (player != null || !(Boolean)this.humanClicks.getValue() || this.c9j.m_0_boolean(AimUtil.isLookingAt(Onetap.ROTATION_MODES.toRotations(), floatValue2, aABB2))) {
+               boolean passHumanClickGate = koprotActive || player != null || !(Boolean)this.humanClicks.getValue() || this.c9j.m_0_boolean(AimUtil.isLookingAt(Onetap.ROTATION_MODES.toRotations(), floatValue2, aABB2));
+               if (passHumanClickGate) {
                   if (this.isBlocking()) {
                      this.releaseShield();
                   } else if (this.value2 != MinecraftAccess.MINECRAFT.player.tickCount) {
                      if (!(Boolean)this.dontHitWhileEating.getValue() || !MinecraftAccess.MINECRAFT.player.isUsingItem()) {
+                        String sprintMode = (String)this.sprintReset.getValue();
                         boolean flag17 = MinecraftAccess.MINECRAFT.player.isSprinting();
-                        boolean flag18 = C6_f.m_4_boolean() && ((Boolean)this.onlyCrits.getValue() || !((String)this.sprintReset.getValue()).equals("Нету"));
-                        boolean flag19 = flag17 && (flag18 || ((String)this.sprintReset.getValue()).equals("Пакетный")) && MinecraftAccess.MINECRAFT.getConnection() != null;
+                        boolean flag18 = C6_f.m_4_boolean() && ((Boolean)this.onlyCrits.getValue() || !sprintMode.equals("Нету"));
+                        boolean allowPacketSprint = !koprotActive || sprintMode.equals("Пакетный");
+                        boolean flag19 = flag17 && allowPacketSprint && (flag18 || sprintMode.equals("Пакетный")) && MinecraftAccess.MINECRAFT.getConnection() != null;
                         if (flag19) {
                            if (flag18) {
                               MinecraftAccess.MINECRAFT.player.setSprinting(false);
@@ -480,6 +581,9 @@ public class KillAura extends Module {
                         Runnable runnable = () -> {
                            MinecraftAccess.MINECRAFT.gameMode.attack(MinecraftAccess.MINECRAFT.player, this.livingEntity2);
                            MinecraftAccess.MINECRAFT.player.swing(InteractionHand.MAIN_HAND);
+                           if (koprotActive) {
+                              this.koprotRotation.notifyAttackPerformed();
+                           }
                            if ((Boolean)this.visual360.getValue()) {
                               this.longValue = System.currentTimeMillis();
                            }
@@ -528,7 +632,7 @@ public class KillAura extends Module {
                         }
 
                         this.m_7_void();
-                        this.flag9 = this.value11 > 0 && ((String)this.sprintReset.getValue()).equals("W-тап") && !C6_f.m_4_boolean();
+                        this.flag9 = this.value11 > 0 && sprintMode.equals("W-тап") && !C6_f.m_4_boolean();
                         if (flag19 && flag18) {
                            InventoryUtil.m_7_void();
                         } else if (flag19 && !MinecraftAccess.MINECRAFT.player.isShiftKeyDown()) {
@@ -830,7 +934,8 @@ public class KillAura extends Module {
          flag11 = false;
       }
 
-      if (ShardbetaRotationStorage.active() && RotationModes.isShardMode((String)this.rotation.getValue())) {
+      String currentMode = (String)this.rotation.getValue();
+      if (ShardbetaRotationStorage.active() && (RotationModes.isShardMode(currentMode) || this.isKoprotMode(currentMode))) {
          Vec2 fixed = ShardbetaAuraPipeline.fixMoveInput(event.getForward(), event.getStrafe());
          event.setForward(fixed.y);
          event.setStrafe(fixed.x);
@@ -1110,6 +1215,7 @@ public class KillAura extends Module {
       this.livingEntity3 = null;
       this.value8 = -1;
       this.flag6 = false;
+      this.koprotRotation.reset();
       this.shardbetaRotation.reset();
       ShardbetaRotationStorage.clear();
    }
@@ -1121,6 +1227,7 @@ public class KillAura extends Module {
       this.livingEntity3 = null;
       this.value8 = -1;
       this.flag6 = false;
+      this.koprotRotation.reset();
       this.shardbetaRotation.reset();
       ShardbetaRotationStorage.clear();
       this.shieldBreaker.m_2_void(null);
