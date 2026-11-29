@@ -158,7 +158,7 @@ public final class ClawdCompanion {
     private void updateSleep(LocalPlayer player) {
         double playerSpeed = Math.hypot(player.getDeltaMovement().x, player.getDeltaMovement().z);
         double distance = Math.hypot(player.getX() - this.x, player.getZ() - this.z);
-        boolean active = playerSpeed > 0.035d || distance > 3.0d || player.isSwinging() || player.isUsingItem()
+        boolean active = playerSpeed > 0.035d || distance > 3.0d || player.swinging || player.isUsingItem()
             || Minecraft.getInstance().gui.screen() != null;
 
         if (active || !module.sleep.getValue()) {
@@ -211,7 +211,7 @@ public final class ClawdCompanion {
         this.wasUsingItem = using;
 
         boolean still = this.onGround && Math.hypot(this.vx, this.vz) < 0.025d
-            && !player.isSwinging() && !player.isUsingItem();
+            && !player.swinging && !player.isUsingItem();
         this.idleTicks = still ? this.idleTicks + 1 : 0;
         if (this.idleTicks > 300 && this.danceCooldown == 0 && this.random.nextFloat() < 0.003f) {
             this.danceTicks = 90;
@@ -459,7 +459,7 @@ public final class ClawdCompanion {
             next = this.vy > 0.03d ? State.JUMP : State.FALL;
         } else if (screen && module.typing.getValue() && this.speed < 0.05f) {
             next = State.TYPING;
-        } else if (module.building.getValue() && (mining || (player.isSwinging() && !screen))) {
+        } else if (module.building.getValue() && (mining || (player.swinging && !screen))) {
             next = State.BUILDING;
         } else if (this.victoryTicks > 0 && this.onGround) {
             next = State.VICTORY;
