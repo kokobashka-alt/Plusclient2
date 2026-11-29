@@ -27,7 +27,7 @@ import wtf.onetap.setting.ModeSetting;
  */
 @ModuleInformation(name = "Claude", description = "3D-компаньон Clawd / Verity: ходит за игроком, спит, строит и реагирует", category = Category.RENDER)
 public final class Claude extends Module {
-    public final ModeSetting skin = new ModeSetting("Скин", "Какой питомец ходит за тобой", "Clawd", "Verity").build();
+public final ModeSetting skin = new ModeSetting("Скин", "Clawd", "Clawd", "Verity").build();
     public final FloatSetting scale = new FloatSetting("Размер", 1.0F, 0.5F, 2.0F, 0.05F).build();
     public final BooleanSetting sleep = new BooleanSetting("Сон", true).build();
     public final FloatSetting sleepDelay = new FloatSetting("Задержка сна (сек)", 6.0F, 2.0F, 60.0F, 1.0F)
