@@ -1,0 +1,7 @@
+{
+  "parent": "onetap:item/generated",
+  "textures": {
+    "layer0": "onetap:item/item_replacer/sword/rw_item_mage",
+    "particle": "#layer0"
+  }
+}

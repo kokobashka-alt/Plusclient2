@@ -1,0 +1,7 @@
+{
+  "parent": "minecraft:item/handheld",
+  "textures": {
+    "layer0": "onetap:item/item_replacer/sword/rw_item_scythe",
+    "particle": "#layer0"
+  }
+}
