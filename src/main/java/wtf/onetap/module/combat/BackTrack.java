@@ -51,6 +51,14 @@ import wtf.onetap.util.MinecraftAccess;
  */
 @ModuleInformation(name = "BackTrack", description = "Задерживает входящие пакеты, модель цели отстаёт от реальной позиции", category = Category.COMBAT)
 public class BackTrack extends Module {
+   /** Squared distance from a point to the closest point of the box (0 if inside). */
+   private static double squaredDistanceToBox(AABB box, Vec3 point) {
+      double dx = Math.max(Math.max(box.minX - point.x, 0.0), point.x - box.maxX);
+      double dy = Math.max(Math.max(box.minY - point.y, 0.0), point.y - box.maxY);
+      double dz = Math.max(Math.max(box.minZ - point.z, 0.0), point.z - box.maxZ);
+      return dx * dx + dy * dy + dz * dz;
+   }
+
    private static final double MAX_REAL_JUMP = 4.0;
    private static final int HISTORY_SIZE = 5;
 
@@ -225,7 +233,7 @@ public class BackTrack extends Module {
       Vec3 eye = MinecraftAccess.MINECRAFT.player.getEyePosition();
       double width = width(current);
       double height = height(current);
-      double dist = Math.sqrt(boxAt(real, width, height).squaredMagnitude(eye));
+      double dist = Math.sqrt(squaredDistanceToBox(boxAt(real, width, height), eye));
       if (smooth) {
          this.smoothTick(current, eye, real, width, height, dist);
       } else {
@@ -242,7 +250,7 @@ public class BackTrack extends Module {
       Matrix4f matrix = new Matrix4f(event.getMatrix4f()).mul(event.getMatrix4f2());
       AABB box = this.target.getBoundingBox();
       Vec3 current = this.target.position();
-      double dist = Math.sqrt(box.squaredMagnitude(MinecraftAccess.MINECRAFT.player.getEyePosition()));
+      double dist = Math.sqrt(squaredDistanceToBox(box, MinecraftAccess.MINECRAFT.player.getEyePosition()));
       updateColor(this.color, dist, event.getFloatValue());
       drawBoxAt(matrix, camera, box, packColor(this.color));
       if (this.showReal.getValue() && this.isHolding()) {
@@ -263,7 +271,7 @@ public class BackTrack extends Module {
       this.pushHistory(real);
       double lead = dist + (this.pingCompensation.getValue() ? this.predictLead(eye, real) : 0.0);
       float model = this.modelDistance.getFloat();
-      double livingDist = Math.sqrt(living.getBoundingBox().squaredMagnitude(eye));
+      double livingDist = Math.sqrt(squaredDistanceToBox(living.getBoundingBox(), eye));
       long now = System.currentTimeMillis();
 
       if (this.releaseOnLowHp.getValue() && MinecraftAccess.MINECRAFT.player.getHealth() < this.lowHp.getFloat()) {
@@ -289,7 +297,7 @@ public class BackTrack extends Module {
    }
 
    private void standTick(LivingEntity living, Vec3 eye, double dist) {
-      double direct = Math.sqrt(living.getBoundingBox().squaredMagnitude(eye));
+      double direct = Math.sqrt(squaredDistanceToBox(living.getBoundingBox(), eye));
       double predicted = dist + this.lastDelta * (this.latencyMs() / 100.0 + 1.0);
       boolean approaching = this.standLast >= 0.0 && dist > this.standLast + 0.02;
       this.standLast = dist;
@@ -490,7 +498,7 @@ public class BackTrack extends Module {
          return 0.0;
       }
       AABB box = new AABB(pos.x - this.anchorHalf, pos.y, pos.z - this.anchorHalf, pos.x + this.anchorHalf, pos.y + this.anchorHeight, pos.z + this.anchorHalf);
-      return Math.sqrt(box.squaredMagnitude(this.anchor));
+      return Math.sqrt(squaredDistanceToBox(box, this.anchor));
    }
 
    private long syncClock(long now) {
