@@ -1,5 +1,5 @@
 
-name: Create Sword Folder
+name: Create AspectDLC Items Folder
 
 on:
   workflow_dispatch:
@@ -15,16 +15,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Create sword folder
+      - name: Create items folder
         run: |
-          mkdir -p src/main/resources/assets/onetap/models/item/sword
-          touch src/main/resources/assets/onetap/models/item/sword/.gitkeep
+          mkdir -p src/main/resources/assets/aspectdlc/items
+          touch src/main/resources/assets/aspectdlc/items/.gitkeep
 
       - name: Commit folder
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add src/main/resources/assets/onetap/models/item/sword/.gitkeep
-          git commit -m "Create sword folder" || echo "Folder already exists"
+          git add src/main/resources/assets/aspectdlc/items/.gitkeep
+          git commit -m "Create aspectdlc items folder" || echo "Folder already exists"
           git push
           
