@@ -82,6 +82,11 @@ public class KoprotRotation implements MinecraftAccess {
     private double lastMaxRange = 3.0;
 
     public KoprotRotation() {
+        this(new BiomechanicalConfig());
+    }
+
+    public KoprotRotation(BiomechanicalConfig config) {
+        this.activeConfig = config != null ? config : new BiomechanicalConfig();
         reset();
     }
 
