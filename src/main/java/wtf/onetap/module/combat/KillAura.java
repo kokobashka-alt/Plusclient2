@@ -91,7 +91,7 @@ public class KillAura extends Module {
    private final FloatSetting legitVertical = new FloatSetting("Вертикаль", 0.6F, 0.0F, 1.0F, 0.05F).visibleWhen(() -> ((String)this.rotation.getValue()).equals("Legit")).build();
    private final MultiModeSetting targets = new MultiModeSetting("Цели", "Игроки", "Игроки", "Голые", "Мобы", "Животные").build();
    private final ModeSetting priority = new ModeSetting("Приоритет", "Дистанция", "Дистанция", "ФОВ", "Здоровье").build();
-   private final ModeSetting correction = new ModeSetting("Коррекция", "Полная", "Полная", "Прямая", "Таргетированная", "Незаметная").build();
+   private final ModeSetting correction = new ModeSetting("Коррекция", "Полная", "Полная", "Легитная", "Прямая", "Таргетированная", "Незаметная").build();
    private final BooleanSetting humanClicks = new BooleanSetting("Человечные клики", false).build();
    private final BooleanSetting clientLook = new BooleanSetting("ClientLook", false).visibleWhen(() -> !((String)this.rotation.getValue()).equals("Assist") && !((String)this.rotation.getValue()).equals("Legit")).build();
    private final BooleanSetting aimBackDelay = new BooleanSetting("Задержка отводки", false).build();
@@ -140,6 +140,7 @@ public class KillAura extends Module {
    public boolean flag10;
    public static boolean flag11;
    private long longValue;
+   private float lastLegitMoveAngle = Float.NaN;
    private static boolean flag12;
 
    private static String[] buildRotationModes() {
@@ -478,6 +479,20 @@ public class KillAura extends Module {
                               boolean serverRayOnTarget = AimUtil.isLookingAt(serverRot, floatValue4, aABB2);
                               boolean crosshairOnTarget = serverRayOnTarget
                                  && this.koprotRotation.isCrosshairOnTarget(this.livingEntity2, floatValue4);
+
+                              // Специальный промах каждые 14 ударов (13 попаданий -> 14-й взмах мимо хитбокса)
+                              if (!flag25 && this.koprotRotation.isForcedMissScheduled()) {
+                                 if (!crosshairOnTarget) {
+                                    if (this.value2 != MinecraftAccess.MINECRAFT.player.tickCount
+                                       && (!(Boolean)this.dontHitWhileEating.getValue() || !MinecraftAccess.MINECRAFT.player.isUsingItem())) {
+                                       MinecraftAccess.MINECRAFT.player.swing(InteractionHand.MAIN_HAND);
+                                       this.koprotRotation.notifyForcedMissExecuted();
+                                       this.value = 0;
+                                    }
+                                 }
+                                 return;
+                              }
+
                               if (!crosshairOnTarget) {
                                  boolean strafeMissOpportunity = this.koprotRotation.shouldSimulateStrafeMiss(this.livingEntity2, floatValue4)
                                     || (this.koprotRotation.isBufferDrainActive()
@@ -967,6 +982,7 @@ public class KillAura extends Module {
 
       if (useStorageMoveFix) {
          flag11 = false;
+         this.lastLegitMoveAngle = Float.NaN;
          Vec2 fixed = ShardbetaAuraPipeline.fixMoveInput(event.getForward(), event.getStrafe());
          event.setForward(fixed.y);
          event.setStrafe(fixed.x);
@@ -977,6 +993,50 @@ public class KillAura extends Module {
       float floatValue2 = event.getStrafe();
       String text = (String)this.correction.getValue();
       if ((floatValue != 0.0F || floatValue2 != 0.0F) && livingEntity != null && !text.equals("Полная")) {
+         if (text.equals("Легитная")) {
+            flag11 = false;
+            float clientYaw = MinecraftAccess.MINECRAFT.player.getYRot();
+            float serverYaw = clientYaw;
+            if (Onetap.ROTATION_MODES != null && Onetap.ROTATION_MODES.isFlag()) {
+               Rotations serverRot = Onetap.ROTATION_MODES.toRotations();
+               if (serverRot != null) {
+                  serverYaw = serverRot.getFloatValue();
+               }
+            } else if (this.isKoprotRotation() && this.koprotRotation.isEngagedOrDisengaging()) {
+               serverYaw = this.koprotRotation.getYaw();
+            }
+
+            float inputAngle = (float)Math.toDegrees(Math.atan2(floatValue, floatValue2));
+            float relativeAngle = Mth.wrapDegrees(inputAngle + (clientYaw - serverYaw));
+
+            // Гистерезис ±6.5° вокруг 45° границ клавиш WASD, чтобы микротремор не спамил стрейфами
+            float quantizedAngle;
+            if (!Float.isNaN(this.lastLegitMoveAngle) && Math.abs(Mth.wrapDegrees(relativeAngle - this.lastLegitMoveAngle)) < 29.0F) {
+               quantizedAngle = this.lastLegitMoveAngle;
+            } else {
+               quantizedAngle = Math.round(relativeAngle / 45.0F) * 45.0F;
+               this.lastLegitMoveAngle = quantizedAngle;
+            }
+
+            double rad = Math.toRadians(quantizedAngle);
+            int strafeKey = Math.round((float)Math.cos(rad));
+            int forwardKey = Math.round((float)Math.sin(rad));
+            if (this.flag9 && forwardKey > 0) {
+               forwardKey = 0;
+            }
+
+            Vec2 legitVec = new Vec2(strafeKey, forwardKey);
+            Integer protocol = InventoryUtil.getProtocolVersion();
+            if (protocol == null || protocol > 769) {
+               legitVec = legitVec.normalized();
+            }
+
+            event.setForward(legitVec.y);
+            event.setStrafe(legitVec.x);
+            return;
+         }
+
+         this.lastLegitMoveAngle = Float.NaN;
          float floatValue3;
          if (text.equals("Прямая")) {
             flag11 = false;
@@ -1017,6 +1077,7 @@ public class KillAura extends Module {
          event.setStrafe(vec2.x);
       } else {
          flag11 = false;
+         this.lastLegitMoveAngle = Float.NaN;
       }
    }
 
@@ -1293,6 +1354,7 @@ public class KillAura extends Module {
       this.livingEntity3 = null;
       this.value8 = -1;
       this.flag6 = false;
+      this.lastLegitMoveAngle = Float.NaN;
       this.koprotRotation.reset();
       this.shardbetaRotation.reset();
       ShardbetaRotationStorage.clear();
@@ -1305,6 +1367,7 @@ public class KillAura extends Module {
       this.livingEntity3 = null;
       this.value8 = -1;
       this.flag6 = false;
+      this.lastLegitMoveAngle = Float.NaN;
       this.koprotRotation.reset();
       this.shardbetaRotation.reset();
       ShardbetaRotationStorage.clear();
