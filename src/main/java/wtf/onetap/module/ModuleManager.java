@@ -171,6 +171,10 @@ import wtf.onetap.module.render.Weather;
 import wtf.onetap.module.render.Wings;
 import wtf.onetap.module.render.Zoom;
 import wtf.onetap.module.render.pet.Claude;
+import wtf.onetap.module.render.TalismanIndication;
+
+
+   
 
 public class ModuleManager {
    private final List<Module> modules;
@@ -386,7 +390,9 @@ public class ModuleManager {
          new AutoJoiner(),
          new AimAssist(),
          new TriggerBot(),
-         new AntiTotemExploit()
+         new AntiTotemExploit(),
+         new TalismanIndication(),
+         
       );
    }
 
