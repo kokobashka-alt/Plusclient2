@@ -795,15 +795,26 @@ public class KoprotRotation implements MinecraftAccess {
 
     // =========================================================================
     // 3. Сканер поверхности хитбокса на базе кубических сплайнов Эрмита:
-    //    - Без искусственной фиксации в 1 точке головы
-    //    - Живое перетекание по верхней груди, плечам, шее и голове
-    //    - Смещение точки контакта вдоль стрейфа и инерции удара (как на видео)
+    //    - Одна стабильная точка в верхней части торса на цель (почти без мультипоинта, как на видео)
+    //    - Редкая медленная подстройка якоря, микродрейф <1% хитбокса
+    //    - Небольшое упреждение по относительной скорости цели
     // =========================================================================
     private static final class HermiteSurfaceScanner {
         private final Random random;
         private final VossPinkNoise noiseX;
         private final VossPinkNoise noiseY;
         private final VossPinkNoise noiseZ;
+
+        // Якорная модель: одна точка наводки на цель, без блуждания по хитбоксу.
+        // Значения относительные (0..1 внутри AABB). Некалиброваны по игре, взяты из оценки видео.
+        private static final double ANCHOR_SPREAD_XZ = 0.045;
+        private static final double ANCHOR_SPREAD_Y = 0.030;
+        private static final double ANCHOR_Y_GROUND = 0.72;
+        private static final double ANCHOR_Y_AIR = 0.76;
+        private static final double DRIFT_AMP_XZ = 0.006;
+        private static final double DRIFT_AMP_Y = 0.004;
+        private static final int RETARGET_MIN_TICKS = 60;
+        private static final int RETARGET_SPAN_TICKS = 60;
 
         private Vec3 p0 = new Vec3(0.50, 0.74, 0.50);
         private Vec3 v0 = Vec3.ZERO;
@@ -834,26 +845,21 @@ public class KoprotRotation implements MinecraftAccess {
         }
 
         void onTargetAcquired(Random rnd, boolean isAirborne) {
-            p0 = new Vec3(0.50, isAirborne ? 0.80 : 0.70, 0.50);
+            p0 = new Vec3(0.50, isAirborne ? ANCHOR_Y_AIR : ANCHOR_Y_GROUND, 0.50);
             v0 = Vec3.ZERO;
-            scheduleNextSpline(rnd, isAirborne, 0.14);
+            scheduleNextSpline(rnd, isAirborne, ANCHOR_SPREAD_XZ);
         }
 
         void onJumpPhaseChanged(boolean isAirborne, Random rnd) {
-            // Плавный переход без 1-тикового скачка: в прыжке смещаем центр распределения выше (0.76..0.88),
-            // на земле возвращаем в рабочую зону грудь-плечи-шея (0.62..0.82)
-            scheduleNextSpline(rnd, isAirborne, 0.11);
+            // Точка наводки в прыжке не переизбирается: смена фазы не должна давать нового «поинта»
+
         }
 
         void onHitImpacted(Random rnd, boolean isAirborne, float lastDeltaYaw) {
             // После удара прицел чуть проскальзывает в сторону движения кисти и слегка вниз
-            float dir = Math.abs(lastDeltaYaw) > 0.15f ? Math.signum(lastDeltaYaw) : (rnd.nextBoolean() ? 1.0f : -1.0f);
-            postHitFollowBiasX = Mth.clamp(dir * (0.06f + rnd.nextFloat() * 0.07f), -0.15f, 0.15f);
-            postHitFollowBiasY = -(0.03f + rnd.nextFloat() * 0.05f);
-
-            if (splineT > 0.55f) {
-                scheduleNextSpline(rnd, isAirborne, 0.12);
-            }
+            // Удар не сдвигает точку наводки: инерционный увод прицела делает CombatInertiaModulator по углам
+            postHitFollowBiasX = 0.0f;
+            postHitFollowBiasY = 0.0f;
         }
 
         private void scheduleNextSpline(Random rnd, boolean isAirborne, double spreadXZ) {
@@ -863,30 +869,25 @@ public class KoprotRotation implements MinecraftAccess {
             p0 = currentPos;
             v0 = currentVel;
 
-            double nx = Mth.clamp(0.50 + rnd.nextGaussian() * spreadXZ, 0.24, 0.76);
-            double nz = Mth.clamp(0.50 + rnd.nextGaussian() * spreadXZ, 0.24, 0.76);
+            double nx = Mth.clamp(0.50 + rnd.nextGaussian() * spreadXZ, 0.40, 0.60);
+            double nz = Mth.clamp(0.50 + rnd.nextGaussian() * spreadXZ, 0.40, 0.60);
 
             // Как в боях в яме и на открытой местности во втором видео:
             // в воздухе прицел держит линию грудь-шея-голова (0.68..0.86),
             // на земле плавно гуляет по груди/плечам/верхнему торсу (0.56..0.82)
-            double baseHeight = isAirborne ? 0.765 : 0.695;
-            double heightSpread = isAirborne ? 0.048 : 0.065;
+            double baseHeight = isAirborne ? ANCHOR_Y_AIR : ANCHOR_Y_GROUND;
             double ny = Mth.clamp(
-                    baseHeight + rnd.nextGaussian() * heightSpread,
-                    isAirborne ? 0.66 : 0.53,
-                    isAirborne ? 0.88 : 0.84
+                    baseHeight + rnd.nextGaussian() * ANCHOR_SPREAD_Y,
+                    isAirborne ? 0.68 : 0.62,
+                    isAirborne ? 0.84 : 0.80
             );
 
             p1 = new Vec3(nx, ny, nz);
-            v1 = new Vec3(
-                    rnd.nextGaussian() * 0.08,
-                    rnd.nextGaussian() * 0.04,
-                    rnd.nextGaussian() * 0.08
-            );
+            v1 = Vec3.ZERO;
 
             splineT = 0.0f;
-            // Плавное движение по сплайну за ~12-22 тика
-            splineRate = 0.045f + rnd.nextFloat() * 0.038f;
+            // Редкая плавная подстройка якоря раз в 60-120 тиков
+            splineRate = 1.0f / (RETARGET_MIN_TICKS + rnd.nextInt(RETARGET_SPAN_TICKS));
         }
 
         Vec3 evaluateAimPoint(
@@ -901,7 +902,7 @@ public class KoprotRotation implements MinecraftAccess {
                 int ticksSinceAttack
         ) {
             if (splineT >= 1.0f) {
-                scheduleNextSpline(random, isAirborne, isAirborne ? 0.10 : 0.13);
+                scheduleNextSpline(random, isAirborne, ANCHOR_SPREAD_XZ);
             } else {
                 splineT = Math.min(1.0f, splineT + splineRate);
             }
@@ -913,15 +914,15 @@ public class KoprotRotation implements MinecraftAccess {
             postHitFollowBiasY *= 0.82f;
 
             // Непрерывный 1/f дрейф точки прицеливания по поверхности хитбокса
-            double driftAmp = 0.028 + bio.fatigue * 0.016;
+            double driftAmp = DRIFT_AMP_XZ + bio.fatigue * 0.003;
             double ox = noiseX.next() * driftAmp;
-            double oy = noiseY.next() * (isAirborne ? 0.014 : 0.024);
+            double oy = noiseY.next() * DRIFT_AMP_Y;
             double oz = noiseZ.next() * driftAmp;
 
             // Учёт относительного движения при стрейфах (создаёт естественное отставание по краю хитбокса)
             Vec3 relVel = targetVel.subtract(playerVel);
-            double relLeadX = Mth.clamp(relVel.x * 0.14, -0.10, 0.10);
-            double relLeadZ = Mth.clamp(relVel.z * 0.14, -0.10, 0.10);
+            double relLeadX = Mth.clamp(relVel.x * 0.10, -0.06, 0.06);
+            double relLeadZ = Mth.clamp(relVel.z * 0.10, -0.06, 0.06);
 
             double minY = isAirborne ? 0.70 : 0.50;
             double maxY = isAirborne ? 0.93 : 0.88;
