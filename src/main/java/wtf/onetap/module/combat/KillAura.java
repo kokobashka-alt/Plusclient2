@@ -156,7 +156,9 @@ public class KillAura extends Module {
             }
          }
       }
-      modes.add("koprot");
+      if (modes.stream().noneMatch(m -> m.equalsIgnoreCase("koprot"))) {
+         modes.add("Koprot");
+      }
       return modes.toArray(new String[0]);
    }
 
@@ -180,14 +182,26 @@ public class KillAura extends Module {
    }
 
    /**
-    * Применяет уже квантованные по GCD углы koprot напрямую в ShardbetaRotationStorage
-    * и при включённом ClientLook синхронизирует камеру игрока без повторного округления.
+    * Применяет уже квантованные по GCD углы koprot в ShardbetaRotationStorage (для коррекции движения)
+    * и в Onetap.ROTATION_MODES (для silent-пакетов на сервер или ClientLook-камеры).
     */
    private void applyKoprotAngles(float yaw, float pitch) {
       ShardbetaRotationStorage.begin(yaw, pitch);
-      if (this.shouldUseClientLook() && MinecraftAccess.MINECRAFT.player != null) {
-         MinecraftAccess.MINECRAFT.player.setYRot(yaw);
-         MinecraftAccess.MINECRAFT.player.setXRot(pitch);
+      Onetap.ROTATION_MODES.rotateWithSensitivity(
+         new Rotations(yaw, pitch),
+         this.shouldUseClientLook(),
+         10
+      );
+   }
+
+   private void releaseKoprotRotation(boolean instantReturn) {
+      ShardbetaRotationStorage.clear();
+      if (Onetap.ROTATION_MODES.isFlag()) {
+         if (this.shouldUseClientLook()) {
+            Onetap.ROTATION_MODES.applyAndFinish();
+         } else {
+            Onetap.ROTATION_MODES.startReturn(instantReturn ? 0L : (this.aimBackDelay.getValue() ? 100L : 0L));
+         }
       }
    }
 
@@ -247,18 +261,17 @@ public class KillAura extends Module {
          if (this.flag3 || this.isOtherAuraBusy()) {
             CombatPlanner.COMBAT_PLANNER.setPlan(null);
             this.koprotRotation.reset();
-            ShardbetaRotationStorage.clear();
+            this.releaseKoprotRotation(true);
          } else if (this.livingEntity2 == null) {
             this.shardbetaRotation.reset();
             String effectiveNoTargetMode = flag13 && this.getElytraResolver() != null ? "Vanilla" : text;
             if (this.isKoprotMode(effectiveNoTargetMode) && this.koprotRotation.isEngagedOrDisengaging()) {
                this.syncKoprotProfile();
-               boolean wasEngagedOrDisengaging = this.koprotRotation.isEngagedOrDisengaging();
                this.koprotRotation.update(null);
-               if (this.koprotRotation.isDisengaging() || wasEngagedOrDisengaging) {
+               if (this.koprotRotation.isDisengaging()) {
                   this.applyKoprotAngles(this.koprotRotation.getYaw(), this.koprotRotation.getPitch());
                } else {
-                  ShardbetaRotationStorage.clear();
+                  this.releaseKoprotRotation(true);
                }
             } else {
                this.koprotRotation.reset();
@@ -371,7 +384,7 @@ public class KillAura extends Module {
             } else {
                this.koprotRotation.reset();
                this.shardbetaRotation.reset();
-               ShardbetaRotationStorage.clear();
+               this.releaseKoprotRotation(true);
             }
 
             boolean flag23 = ((String)this.sprintReset.getValue()).equals("W-тап") && !C6_f.m_4_boolean();
