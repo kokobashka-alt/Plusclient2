@@ -12,9 +12,9 @@ import java.util.Random;
 public class KoprotRotation implements MinecraftAccess {
 
     public enum GripProfile {
-        CLAW_AGGRESSIVE(1.16f, 0.86f, 1.12f, 1),
-        PALM_RELAXED(0.84f, 1.10f, 0.82f, 2),
-        HYBRID_BALANCED(1.00f, 1.00f, 1.00f, 1);
+        CLAW_AGGRESSIVE(1.18f, 0.86f, 1.12f, 1),
+        PALM_RELAXED(0.88f, 1.10f, 0.84f, 1),
+        HYBRID_BALANCED(1.04f, 1.00f, 1.00f, 1);
 
         public final float responsivenessScale;
         public final float tremorScale;
@@ -59,7 +59,7 @@ public class KoprotRotation implements MinecraftAccess {
     private final BiomechanicalDriftEngine driftEngine = new BiomechanicalDriftEngine(random);
     private final VisuomotorPerceptionBuffer perceptionBuffer = new VisuomotorPerceptionBuffer();
     private final CurvedMultipointHitboxScanner hitboxScanner = new CurvedMultipointHitboxScanner(random);
-    private final MinimumJerkMotorController motorController = new MinimumJerkMotorController();
+    private final MinimumJerkMotorController motorController = new MinimumJerkMotorController(random);
     private final BroadbandTremorSynthesizer tremorSynthesizer = new BroadbandTremorSynthesizer(random);
     private final AttackWindowModulator attackModulator = new AttackWindowModulator(random);
     private final PitchDynamicsGuard pitchGuard = new PitchDynamicsGuard();
@@ -80,6 +80,16 @@ public class KoprotRotation implements MinecraftAccess {
     private int activeEntityId = -1;
     private LivingEntity lastTarget = null;
     private double lastMaxRange = 3.0;
+
+    // Счётчик серии ударов для специального промаха каждые 14 ударов
+    private int consecutiveLandedHits = 0;
+    private boolean forcedMissScheduled = false;
+    private int forcedMissTicksActive = 0;
+    private float forcedMissYawOffset = 0.0f;
+    private float forcedMissPitchOffset = 0.0f;
+
+    // Состояние прыжка для стабильной фиксации на голове/шее без вертикальной болтанки
+    private boolean wasAirborne = false;
 
     public KoprotRotation() {
         this(new BiomechanicalConfig());
@@ -105,7 +115,7 @@ public class KoprotRotation implements MinecraftAccess {
         this.currentPitch = Mth.clamp(pitch, -89.9f, 89.9f);
         this.lastDeltaYaw = 0.0f;
         this.lastDeltaPitch = 0.0f;
-        this.motorController.reset(this.currentYaw, this.currentPitch);
+        this.motorController.syncPosition(this.currentYaw, this.currentPitch);
     }
 
     public void reset() {
@@ -125,6 +135,13 @@ public class KoprotRotation implements MinecraftAccess {
         activeEntityId = -1;
         lastTarget = null;
         state = RotationState.IDLE;
+
+        consecutiveLandedHits = 0;
+        forcedMissScheduled = false;
+        forcedMissTicksActive = 0;
+        forcedMissYawOffset = 0.0f;
+        forcedMissPitchOffset = 0.0f;
+        wasAirborne = false;
 
         driftEngine.reset(activeConfig);
         perceptionBuffer.reset();
@@ -180,6 +197,7 @@ public class KoprotRotation implements MinecraftAccess {
             perceptionBuffer.reset();
             hitboxScanner.onTargetSwitch(random);
             attackModulator.onTargetSwitch();
+            motorController.onNewSubmovement(random);
             state = RotationState.ACQUIRING;
         }
 
@@ -190,29 +208,56 @@ public class KoprotRotation implements MinecraftAccess {
             imminentAttackTicks--;
         }
 
+        // Определяем фазу прыжка / нахождения в воздухе
+        boolean isAirborne = !client.player.onGround()
+                && !client.player.isFallFlying()
+                && !client.player.isInWater()
+                && !client.player.onClimbable();
+
+        if (isAirborne != wasAirborne) {
+            // Резкий биомеханический переход при отрыве от земли и приземлении
+            hitboxScanner.onAirborneStateChanged(isAirborne, random);
+            motorController.onNewSubmovement(random);
+            wasAirborne = isAirborne;
+        }
+
         // 1. Медленный дрейф биомеханического профиля (усталость / смена хвата)
         driftEngine.step(activeConfig);
 
-        // 2. Буфер зрительно-моторной задержки (реакция 1-3 тика на смену стрейфа)
-        Vec3 perceivedPos = perceptionBuffer.pushAndSample(target, driftEngine.reactionDelayTicks);
+        // 2. Буфер зрительно-моторной задержки (без вертикального лага в прыжке)
+        Vec3 perceivedPos = perceptionBuffer.pushAndSample(target, driftEngine.reactionDelayTicks, isAirborne);
         AABB perceivedBox = target.getBoundingBox().move(perceivedPos.subtract(target.position()));
 
-        // 3. Криволинейный анатомический сканер хитбокса (3D Безье + розовый шум)
+        // 3. Мультипоинт-сканер хитбокса: в прыжке — голова/шея с резким переходом в 3-5 ударов
         Vec3 eyePos = client.player.getEyePosition();
+        double dist3D = eyePos.distanceTo(perceivedBox.getCenter());
         Vec3 aimPoint = hitboxScanner.computeAimPoint(
                 eyePos,
                 perceivedBox,
                 target.getDeltaMovement(),
-                driftEngine
+                driftEngine,
+                isAirborne,
+                dist3D,
+                lastMaxRange
         );
 
         float[] desiredAngles = computeLookAngles(eyePos, aimPoint);
         float targetYaw = desiredAngles[0];
         float targetPitch = desiredAngles[1];
 
-        // 4. Модуляция окна вокруг атаки (снятие фиксации + контролируемый перелёт)
+        // 4. Модуляция окна атаки + специальный промах каждые 14 ударов
         boolean inAttackWindow = activeConfig.antiFreezeAttackWindow
                 && ((imminentAttackTicks >= 0 && imminentAttackTicks <= 4) || (ticksSinceLastAttack <= 2));
+
+        boolean applyingForcedMiss = forcedMissScheduled && (inAttackWindow || forcedMissTicksActive > 0);
+        if (applyingForcedMiss) {
+            forcedMissTicksActive++;
+            // Если цель слишком близко и всё ещё в прицеле, плавно усиливаем отвод за край хитбокса
+            if (forcedMissTicksActive > 1 && isCrosshairOnTarget(target, lastMaxRange)) {
+                float sign = forcedMissYawOffset >= 0.0f ? 1.0f : -1.0f;
+                forcedMissYawOffset += sign * 2.4f;
+            }
+        }
 
         float[] modulatedTarget = attackModulator.modulateTarget(
                 currentYaw,
@@ -221,35 +266,45 @@ public class KoprotRotation implements MinecraftAccess {
                 targetPitch,
                 inAttackWindow,
                 driftEngine,
-                selfAuditor.getRisk()
+                selfAuditor.getRisk(),
+                applyingForcedMiss ? forcedMissYawOffset : 0.0f,
+                applyingForcedMiss ? forcedMissPitchOffset : 0.0f
         );
 
         if (attackModulator.isRecoveringOvershoot()) {
             state = RotationState.OVERSHOOT_RECOVERY;
-        } else if (Math.abs(Mth.wrapDegrees(modulatedTarget[0] - currentYaw)) > 14.0f) {
+        } else if (Math.abs(Mth.wrapDegrees(modulatedTarget[0] - currentYaw)) > 12.0f) {
             state = RotationState.ACQUIRING;
         } else {
             state = RotationState.TRACKING;
         }
 
-        // 5. Двухступенчатый Minimum-Jerk контроллер (forearm + wrist)
+        // 5. Быстрый легитный контроллер по закону Фиттса + асимметричный Minimum-Jerk + SDN шум
+        float angularTargetWidth = (float) Math.toDegrees(2.0 * Math.atan2(
+                Math.max(0.35, target.getBbWidth() * 0.5),
+                Math.max(0.45, dist3D)
+        ));
         float[] motorStep = motorController.step(
                 currentYaw,
                 currentPitch,
                 modulatedTarget[0],
                 modulatedTarget[1],
+                angularTargetWidth,
                 driftEngine,
-                attackModulator.getFixationMultiplier(inAttackWindow)
+                attackModulator.getFixationMultiplier(inAttackWindow, applyingForcedMiss),
+                isAirborne,
+                hitboxScanner.isSharpTransitionActive(),
+                random
         );
 
-        // 6. Широкополосный AR(2) + розовый тремор (без периодических синусоид)
-        float[] tremor = tremorSynthesizer.sample(driftEngine, inAttackWindow);
+        // 6. Широкополосный AR(2) тремор (в прыжке вертикальный тремор ослаблен, чтобы не дёргать pitch)
+        float[] tremor = tremorSynthesizer.sample(driftEngine, inAttackWindow, isAirborne);
 
         float rawDeltaYaw = motorStep[0] + tremor[0];
         float rawDeltaPitch = motorStep[1] + tremor[1];
 
-        // 7. Защита вертикальной дисперсии и лаг-1 автокорреляции pitch
-        rawDeltaPitch = pitchGuard.filterPitchDelta(rawDeltaYaw, rawDeltaPitch);
+        // 7. Защита вертикальной динамики (в прыжке не душит pitch, но убирает качели вверх-вниз)
+        rawDeltaPitch = pitchGuard.filterPitchDelta(rawDeltaYaw, rawDeltaPitch, isAirborne, hitboxScanner.isSharpTransitionActive());
 
         // 8. Точное GCD-квантование под чувствительность мыши клиента
         double sens = getMouseSensitivity(client);
@@ -290,13 +345,14 @@ public class KoprotRotation implements MinecraftAccess {
         lastTarget = null;
         ticksSinceLastAttack = Math.min(ticksSinceLastAttack + 1, 200);
         imminentAttackTicks = -1;
+        wasAirborne = false;
 
         float playerYaw = client.player.getYRot();
         float playerPitch = client.player.getXRot();
         float yawDiff = Mth.wrapDegrees(playerYaw - currentYaw);
         float pitchDiff = playerPitch - currentPitch;
 
-        if (Math.hypot(yawDiff, pitchDiff) < 0.35 || disengageTicks > 18) {
+        if (Math.hypot(yawDiff, pitchDiff) < 0.35 || disengageTicks > 14) {
             currentYaw = playerYaw;
             currentPitch = playerPitch;
             lastDeltaYaw = 0.0f;
@@ -309,9 +365,9 @@ public class KoprotRotation implements MinecraftAccess {
         disengageTicks++;
         driftEngine.step(activeConfig);
 
-        float blend = Mth.clamp(0.18f + disengageTicks * 0.025f, 0.18f, 0.55f);
-        float[] tremor = tremorSynthesizer.sample(driftEngine, false);
-        float rawDy = yawDiff * blend + tremor[0] * 0.5f;
+        float blend = Mth.clamp(0.24f + disengageTicks * 0.035f, 0.24f, 0.65f);
+        float[] tremor = tremorSynthesizer.sample(driftEngine, false, false);
+        float rawDy = yawDiff * blend + tremor[0] * 0.45f;
         float rawDp = pitchDiff * blend + tremor[1] * 0.35f;
 
         double sens = getMouseSensitivity(client);
@@ -338,13 +394,40 @@ public class KoprotRotation implements MinecraftAccess {
         imminentAttackTicks = -1;
         attackModulator.onAttackExecuted(lastDeltaYaw, lastDeltaPitch, driftEngine);
         hitboxScanner.onAttackImpulse(random);
+        motorController.onNewSubmovement(random);
         selfAuditor.markLastTickAttack();
+
+        consecutiveLandedHits++;
+        if (consecutiveLandedHits >= 13) {
+            // 13 попаданий выполнено -> 14-й удар будет специальным легитным промахом
+            forcedMissScheduled = true;
+            forcedMissTicksActive = 0;
+            float sideSign = Math.abs(lastDeltaYaw) > 0.12f
+                    ? Math.signum(lastDeltaYaw)
+                    : (random.nextBoolean() ? 1.0f : -1.0f);
+            forcedMissYawOffset = sideSign * (3.5f + random.nextFloat() * 1.7f);
+            forcedMissPitchOffset = (float) random.nextGaussian() * 0.35f;
+        }
     }
 
     public void notifyAttackSwingMiss() {
         ticksSinceLastAttack = 0;
         imminentAttackTicks = -1;
         attackModulator.onSwingMiss(driftEngine);
+        motorController.onNewSubmovement(random);
+    }
+
+    public boolean isForcedMissScheduled() {
+        return forcedMissScheduled;
+    }
+
+    public void notifyForcedMissExecuted() {
+        consecutiveLandedHits = 0;
+        forcedMissScheduled = false;
+        forcedMissTicksActive = 0;
+        forcedMissYawOffset = 0.0f;
+        forcedMissPitchOffset = 0.0f;
+        notifyAttackSwingMiss();
     }
 
     public boolean isEngagedOrDisengaging() {
@@ -375,7 +458,7 @@ public class KoprotRotation implements MinecraftAccess {
     }
 
     public boolean isCrosshairOnTarget(LivingEntity target, double maxRange) {
-        return isCrosshairNearTarget(target, maxRange, 0.06);
+        return isCrosshairNearTarget(target, maxRange, 0.04);
     }
 
     public boolean isCrosshairNearTarget(LivingEntity target, float maxRange, double expandMargin) {
@@ -396,7 +479,7 @@ public class KoprotRotation implements MinecraftAccess {
 
     public boolean shouldSimulateStrafeMiss() {
         return perceptionBuffer.isRecentStrafeReversal()
-                && random.nextFloat() < (0.045f + driftEngine.fatigueLevel * 0.035f);
+                && random.nextFloat() < (0.040f + driftEngine.fatigueLevel * 0.030f);
     }
 
     public boolean shouldSimulateStrafeMiss(LivingEntity target, float maxRange) {
@@ -409,7 +492,7 @@ public class KoprotRotation implements MinecraftAccess {
     }
 
     public boolean shouldJitterAttackTick() {
-        return selfAuditor.getRisk() < 0.42f && random.nextFloat() < 0.14f;
+        return selfAuditor.getRisk() < 0.42f && random.nextFloat() < 0.10f;
     }
 
     public float getYaw() {
@@ -469,6 +552,9 @@ public class KoprotRotation implements MinecraftAccess {
 
         float forearmResponsiveness;
         float wristResponsiveness;
+        float fittsIntercept;
+        float fittsSlope;
+        float sdnGain;
         float arPhi1;
         float arPhi2;
         float tremorAmplitudeYaw;
@@ -500,25 +586,33 @@ public class KoprotRotation implements MinecraftAccess {
 
             this.lastProfile = profile;
             ticks = 0;
-            fatigueLevel = 0.15f + random.nextFloat() * 0.20f;
-            reactionDelayTicks = profile.baseReactionTicks + random.nextInt(2);
+            fatigueLevel = 0.12f + random.nextFloat() * 0.18f;
+            reactionDelayTicks = profile.baseReactionTicks;
 
-            forearmResponsiveness = targetForearm = (0.24f + random.nextFloat() * 0.07f) * profile.responsivenessScale * speedMul;
-            wristResponsiveness = targetWrist = (0.44f + random.nextFloat() * 0.10f) * profile.responsivenessScale * speedMul;
+            // Быстрая, но биомеханически вариативная отзывчивость предплечья и кисти
+            forearmResponsiveness = targetForearm = (0.42f + random.nextFloat() * 0.09f) * profile.responsivenessScale * speedMul;
+            wristResponsiveness = targetWrist = (0.68f + random.nextFloat() * 0.12f) * profile.responsivenessScale * speedMul;
 
-            arPhi1 = targetPhi1 = 0.68f + random.nextFloat() * 0.14f;
+            // Параметры закона Фиттса: MT = a + b * log2(D / W + 1)
+            fittsIntercept = (0.78f + random.nextFloat() * 0.22f) / Math.max(0.6f, profile.responsivenessScale * speedMul);
+            fittsSlope = (0.48f + random.nextFloat() * 0.14f) / Math.max(0.6f, profile.responsivenessScale * speedMul);
+
+            // Коэффициент сигнал-зависимого шума (Harris & Wolpert)
+            sdnGain = 0.042f + random.nextFloat() * 0.022f;
+
+            arPhi1 = targetPhi1 = 0.66f + random.nextFloat() * 0.14f;
             arPhi2 = targetPhi2 = -0.18f - random.nextFloat() * 0.10f;
 
-            tremorAmplitudeYaw = targetTremorYaw = (0.14f + random.nextFloat() * 0.06f) * profile.tremorScale * tremorMul;
-            tremorAmplitudePitch = tremorAmplitudeYaw * 0.42f;
+            tremorAmplitudeYaw = targetTremorYaw = (0.13f + random.nextFloat() * 0.05f) * profile.tremorScale * tremorMul;
+            tremorAmplitudePitch = tremorAmplitudeYaw * 0.36f;
 
             overshootProbability = targetOvershootProb = Mth.clamp(
-                    (0.26f + random.nextFloat() * 0.14f) * profile.overshootScale * overMul,
+                    (0.24f + random.nextFloat() * 0.12f) * profile.overshootScale * overMul,
                     0.10f,
-                    0.65f
+                    0.58f
             );
-            baseFixationStrength = 0.58f + random.nextFloat() * 0.16f;
-            nextMacroShiftTick = 400 + random.nextInt(400);
+            baseFixationStrength = 0.42f + random.nextFloat() * 0.14f;
+            nextMacroShiftTick = 360 + random.nextInt(360);
         }
 
         void step(BiomechanicalConfig config) {
@@ -540,46 +634,45 @@ public class KoprotRotation implements MinecraftAccess {
 
             ticks++;
 
-            // Каждые 20-40 секунд имитируем смену хвата мыши или лёгкую усталость кисти
             if (ticks >= nextMacroShiftTick) {
-                fatigueLevel = Mth.clamp(fatigueLevel + (float) random.nextGaussian() * 0.08f, 0.05f, 0.85f);
+                fatigueLevel = Mth.clamp(fatigueLevel + (float) random.nextGaussian() * 0.07f, 0.05f, 0.80f);
                 targetForearm = Mth.clamp(
-                        (0.26f - fatigueLevel * 0.04f + (float) random.nextGaussian() * 0.02f) * profile.responsivenessScale * speedMul,
-                        0.15f,
-                        0.45f
+                        (0.44f - fatigueLevel * 0.05f + (float) random.nextGaussian() * 0.03f) * profile.responsivenessScale * speedMul,
+                        0.28f,
+                        0.68f
                 );
                 targetWrist = Mth.clamp(
-                        (0.48f - fatigueLevel * 0.06f + (float) random.nextGaussian() * 0.03f) * profile.responsivenessScale * speedMul,
-                        0.28f,
-                        0.72f
+                        (0.70f - fatigueLevel * 0.07f + (float) random.nextGaussian() * 0.04f) * profile.responsivenessScale * speedMul,
+                        0.45f,
+                        0.92f
                 );
-                targetPhi1 = Mth.clamp(0.74f + (float) random.nextGaussian() * 0.05f, 0.58f, 0.88f);
-                targetPhi2 = Mth.clamp(-0.22f + (float) random.nextGaussian() * 0.04f, -0.34f, -0.10f);
+                targetPhi1 = Mth.clamp(0.72f + (float) random.nextGaussian() * 0.05f, 0.56f, 0.86f);
+                targetPhi2 = Mth.clamp(-0.21f + (float) random.nextGaussian() * 0.04f, -0.34f, -0.10f);
                 targetTremorYaw = Mth.clamp(
-                        (0.15f + fatigueLevel * 0.06f + (float) random.nextGaussian() * 0.02f) * profile.tremorScale * tremorMul,
-                        0.07f,
-                        0.32f
+                        (0.14f + fatigueLevel * 0.05f + (float) random.nextGaussian() * 0.02f) * profile.tremorScale * tremorMul,
+                        0.06f,
+                        0.30f
                 );
                 targetOvershootProb = Mth.clamp(
-                        (0.28f + fatigueLevel * 0.12f + (float) random.nextGaussian() * 0.05f) * profile.overshootScale * overMul,
+                        (0.25f + fatigueLevel * 0.10f + (float) random.nextGaussian() * 0.04f) * profile.overshootScale * overMul,
                         0.12f,
-                        0.60f
+                        0.56f
                 );
 
                 if (random.nextFloat() < 0.25f) {
-                    reactionDelayTicks = profile.baseReactionTicks + (fatigueLevel > 0.55f ? 1 : random.nextInt(2));
+                    reactionDelayTicks = profile.baseReactionTicks + (fatigueLevel > 0.60f ? 1 : 0);
                 }
-                nextMacroShiftTick = ticks + 400 + random.nextInt(400);
+                nextMacroShiftTick = ticks + 360 + random.nextInt(360);
             }
 
-            float theta = 0.015f;
-            forearmResponsiveness = ouStep(forearmResponsiveness, targetForearm, theta, 0.0012f, 0.15f, 0.45f);
-            wristResponsiveness = ouStep(wristResponsiveness, targetWrist, theta, 0.0018f, 0.28f, 0.72f);
-            arPhi1 = ouStep(arPhi1, targetPhi1, theta, 0.0020f, 0.55f, 0.90f);
-            arPhi2 = ouStep(arPhi2, targetPhi2, theta, 0.0018f, -0.36f, -0.08f);
-            tremorAmplitudeYaw = ouStep(tremorAmplitudeYaw, targetTremorYaw, theta, 0.0015f, 0.07f, 0.32f);
-            tremorAmplitudePitch = tremorAmplitudeYaw * 0.42f;
-            overshootProbability = ouStep(overshootProbability, targetOvershootProb, theta, 0.0025f, 0.12f, 0.62f);
+            float theta = 0.018f;
+            forearmResponsiveness = ouStep(forearmResponsiveness, targetForearm, theta, 0.0020f, 0.28f, 0.68f);
+            wristResponsiveness = ouStep(wristResponsiveness, targetWrist, theta, 0.0025f, 0.45f, 0.92f);
+            arPhi1 = ouStep(arPhi1, targetPhi1, theta, 0.0020f, 0.55f, 0.88f);
+            arPhi2 = ouStep(arPhi2, targetPhi2, theta, 0.0018f, -0.35f, -0.08f);
+            tremorAmplitudeYaw = ouStep(tremorAmplitudeYaw, targetTremorYaw, theta, 0.0015f, 0.06f, 0.30f);
+            tremorAmplitudePitch = tremorAmplitudeYaw * 0.36f;
+            overshootProbability = ouStep(overshootProbability, targetOvershootProb, theta, 0.0025f, 0.12f, 0.58f);
         }
 
         private float ouStep(float current, float mean, float theta, float sigma, float min, float max) {
@@ -605,7 +698,7 @@ public class KoprotRotation implements MinecraftAccess {
             ticksSinceReversal = 50;
         }
 
-        Vec3 pushAndSample(LivingEntity target, int delayTicks) {
+        Vec3 pushAndSample(LivingEntity target, int delayTicks, boolean isAirborne) {
             Vec3 pos = target.position();
             Vec3 vel = target.getDeltaMovement();
 
@@ -631,17 +724,24 @@ public class KoprotRotation implements MinecraftAccess {
             Vec3 delayedPos = posRing[readIdx];
             Vec3 delayedVel = velRing[readIdx];
 
-            double leadScale = ticksSinceReversal <= 3 ? 0.15 : 0.45;
-            return delayedPos.add(delayedVel.x * leadScale, delayedVel.y * 0.25, delayedVel.z * leadScale);
+            double leadScale = ticksSinceReversal <= 2 ? 0.18 : 0.48;
+            // В прыжке используем актуальную высоту Y цели без задержки, чтобы не было вертикальных качелей
+            double sampledY = isAirborne ? pos.y : (delayedPos.y + delayedVel.y * 0.20);
+            return new Vec3(
+                    delayedPos.x + delayedVel.x * leadScale,
+                    sampledY,
+                    delayedPos.z + delayedVel.z * leadScale
+            );
         }
 
         boolean isRecentStrafeReversal() {
-            return ticksSinceReversal <= 3;
+            return ticksSinceReversal <= 2;
         }
     }
 
     // =========================================================================
-    // 3. Криволинейный анатомический сканер хитбокса (3D Безье + розовый шум)
+    // 3. Мультипоинт-сканер хитбокса + фиксация на голове/шее в прыжке
+    //    с резким переходом каждые 3-5 ударов
     // =========================================================================
     private static final class CurvedMultipointHitboxScanner {
         private final Random random;
@@ -650,10 +750,16 @@ public class KoprotRotation implements MinecraftAccess {
         private final PinkNoiseOctaves pinkZ;
 
         private Vec3 anchorNorm = new Vec3(0.5, 0.72, 0.5);
-        private Vec3 controlNorm = new Vec3(0.45, 0.65, 0.55);
+        private Vec3 controlNorm = new Vec3(0.45, 0.68, 0.55);
         private Vec3 targetNorm = new Vec3(0.5, 0.74, 0.5);
         private float curveProgress = 1.0f;
-        private float curveSpeed = 0.08f;
+        private float curveSpeed = 0.14f;
+
+        // Счётчик 3-5 ударов для резкого перехода между головой / шеей / зонами мультипоинта
+        private int hitsSinceZoneShift = 0;
+        private int nextZoneShiftHitTarget = 4;
+        private boolean preferHeadOverNeck = true;
+        private int sharpTransitionTicks = 0;
 
         CurvedMultipointHitboxScanner(Random random) {
             this.random = random;
@@ -667,54 +773,148 @@ public class KoprotRotation implements MinecraftAccess {
             controlNorm = new Vec3(0.48, 0.68, 0.52);
             targetNorm = new Vec3(0.5, 0.74, 0.5);
             curveProgress = 1.0f;
+            curveSpeed = 0.14f;
+            hitsSinceZoneShift = 0;
+            nextZoneShiftHitTarget = 3 + random.nextInt(3);
+            preferHeadOverNeck = true;
+            sharpTransitionTicks = 0;
         }
 
         void onTargetSwitch(Random rnd) {
-            pickNewBezierArc(rnd, 0.14);
+            hitsSinceZoneShift = 0;
+            nextZoneShiftHitTarget = 3 + rnd.nextInt(3);
+            sharpTransitionTicks = 3;
+            pickNewMultipointArc(rnd, 0.18, false, true);
+        }
+
+        void onAirborneStateChanged(boolean isAirborne, Random rnd) {
+            // При прыжке или приземлении выполняем резкий переход на голову/шею (или обратно на торс)
+            sharpTransitionTicks = 3;
+            pickNewMultipointArc(rnd, isAirborne ? 0.10 : 0.16, isAirborne, true);
         }
 
         void onAttackImpulse(Random rnd) {
-            pickNewBezierArc(rnd, 0.10);
+            hitsSinceZoneShift++;
+            if (hitsSinceZoneShift >= nextZoneShiftHitTarget) {
+                // Каждые 3-5 ударов — резкий переход (между головой и шеей в прыжке или зонами на земле)
+                hitsSinceZoneShift = 0;
+                nextZoneShiftHitTarget = 3 + rnd.nextInt(3); // 3, 4 или 5 ударов
+                preferHeadOverNeck = !preferHeadOverNeck;
+                sharpTransitionTicks = 3;
+                pickNewMultipointArc(rnd, 0.16, false, true);
+            } else {
+                // Плавное смещение мультипоинта внутри текущей зоны после удара
+                pickNewMultipointArc(rnd, 0.12, false, false);
+            }
         }
 
-        private void pickNewBezierArc(Random rnd, double spread) {
+        boolean isSharpTransitionActive() {
+            return sharpTransitionTicks > 0;
+        }
+
+        private void pickNewMultipointArc(Random rnd, double spread, boolean forceAirborneHeadNeck, boolean sharpSnap) {
             anchorNorm = evaluateQuadraticBezier(anchorNorm, controlNorm, targetNorm, curveProgress);
-            double nx = Mth.clamp(0.5 + rnd.nextGaussian() * spread, 0.26, 0.74);
-            double ny = Mth.clamp(0.73 + rnd.nextGaussian() * (spread * 0.65), 0.52, 0.86);
-            double nz = Mth.clamp(0.5 + rnd.nextGaussian() * spread, 0.26, 0.74);
+
+            double nx = Mth.clamp(0.5 + rnd.nextGaussian() * spread, 0.22, 0.78);
+            double nz = Mth.clamp(0.5 + rnd.nextGaussian() * spread, 0.22, 0.78);
+
+            double ny;
+            if (forceAirborneHeadNeck) {
+                // Голова (0.89..0.93) или шея (0.80..0.84)
+                double baseZoneY = preferHeadOverNeck ? 0.905 : 0.818;
+                ny = Mth.clamp(baseZoneY + rnd.nextGaussian() * 0.014, 0.79, 0.94);
+            } else {
+                // Активный мультипоинт по анатомическим зонам торса, плеч и шеи
+                double[] zones = {0.56, 0.67, 0.76, 0.84};
+                double chosenZone = zones[rnd.nextInt(zones.length)];
+                ny = Mth.clamp(chosenZone + rnd.nextGaussian() * 0.045, 0.46, 0.90);
+            }
+
             targetNorm = new Vec3(nx, ny, nz);
 
-            double cx = Mth.clamp((anchorNorm.x + nx) * 0.5 + rnd.nextGaussian() * 0.12, 0.20, 0.80);
-            double cy = Mth.clamp((anchorNorm.y + ny) * 0.5 + rnd.nextGaussian() * 0.08, 0.48, 0.90);
-            double cz = Mth.clamp((anchorNorm.z + nz) * 0.5 + rnd.nextGaussian() * 0.12, 0.20, 0.80);
+            double arcJitter = sharpSnap ? 0.06 : 0.13;
+            double cx = Mth.clamp((anchorNorm.x + nx) * 0.5 + rnd.nextGaussian() * arcJitter, 0.18, 0.82);
+            double cy = Mth.clamp((anchorNorm.y + ny) * 0.5 + rnd.nextGaussian() * (arcJitter * 0.5), 0.44, 0.94);
+            double cz = Mth.clamp((anchorNorm.z + nz) * 0.5 + rnd.nextGaussian() * arcJitter, 0.18, 0.82);
             controlNorm = new Vec3(cx, cy, cz);
 
             curveProgress = 0.0f;
-            curveSpeed = 0.055f + rnd.nextFloat() * 0.045f;
+            curveSpeed = sharpSnap
+                    ? (0.48f + rnd.nextFloat() * 0.22f) // Резкий переход за 1.5-2 тика
+                    : (0.12f + rnd.nextFloat() * 0.08f);
         }
 
-        Vec3 computeAimPoint(Vec3 eyePos, AABB box, Vec3 velocity, BiomechanicalDriftEngine drift) {
+        Vec3 computeAimPoint(
+                Vec3 eyePos,
+                AABB box,
+                Vec3 velocity,
+                BiomechanicalDriftEngine drift,
+                boolean isAirborne,
+                double dist3D,
+                double maxRange
+        ) {
+            if (sharpTransitionTicks > 0) {
+                sharpTransitionTicks--;
+            }
+
+            // Если игрок в прыжке, гарантируем что целевая высота Y находится строго в зоне головы/шеи
+            if (isAirborne) {
+                double desiredHeadNeckY = preferHeadOverNeck ? 0.905 : 0.818;
+                if (targetNorm.y < 0.785 || targetNorm.y > 0.945) {
+                    anchorNorm = evaluateQuadraticBezier(anchorNorm, controlNorm, targetNorm, curveProgress);
+                    targetNorm = new Vec3(targetNorm.x, desiredHeadNeckY, targetNorm.z);
+                    controlNorm = new Vec3(
+                            (anchorNorm.x + targetNorm.x) * 0.5,
+                            desiredHeadNeckY,
+                            (anchorNorm.z + targetNorm.z) * 0.5
+                    );
+                    curveProgress = 0.0f;
+                    curveSpeed = 0.58f;
+                    sharpTransitionTicks = 3;
+                }
+            }
+
             if (curveProgress >= 1.0f) {
-                pickNewBezierArc(random, 0.075);
+                pickNewMultipointArc(random, isAirborne ? 0.09 : 0.13, isAirborne, false);
             } else {
                 curveProgress = Math.min(1.0f, curveProgress + curveSpeed);
             }
 
             Vec3 bezier = evaluateQuadraticBezier(anchorNorm, controlNorm, targetNorm, curveProgress);
 
-            double driftAmp = 0.028 + drift.fatigueLevel * 0.018;
+            double driftAmp = 0.032 + drift.fatigueLevel * 0.018;
             double ox = pinkX.next() * driftAmp;
-            double oy = pinkY.next() * (driftAmp * 0.45);
+            // В прыжке подавляем вертикальный шум, чтобы прицел не прыгал вверх-вниз
+            double oy = pinkY.next() * (isAirborne ? 0.004 : (driftAmp * 0.42));
             double oz = pinkZ.next() * driftAmp;
 
             double leadX = Mth.clamp(velocity.x * 0.18, -0.10, 0.10);
             double leadZ = Mth.clamp(velocity.z * 0.18, -0.10, 0.10);
 
-            double wx = Mth.lerp(Mth.clamp(bezier.x + ox + leadX, 0.18, 0.82), box.minX, box.maxX);
-            double wy = Mth.lerp(Mth.clamp(bezier.y + oy, 0.44, 0.88), box.minY, box.maxY);
-            double wz = Mth.lerp(Mth.clamp(bezier.z + oz + leadZ, 0.18, 0.82), box.minZ, box.maxZ);
+            double normX = Mth.clamp(bezier.x + ox + leadX, 0.18, 0.82);
+            double normY = isAirborne
+                    ? Mth.clamp(bezier.y + oy, 0.79, 0.94)
+                    : Mth.clamp(bezier.y + oy, 0.44, 0.90);
+            double normZ = Mth.clamp(bezier.z + oz + leadZ, 0.18, 0.82);
 
-            if (eyePos.y < box.minY + 0.4) {
+            double wx = Mth.lerp(normX, box.minX, box.maxX);
+            double wy = Mth.lerp(normY, box.minY, box.maxY);
+            double wz = Mth.lerp(normZ, box.minZ, box.maxZ);
+
+            // На грани дистанции удара слегка смещаем мультипоинт к ближайшей поверхности хитбокса для стабильного хита
+            if (dist3D > maxRange * 0.80) {
+                Vec3 center = box.getCenter();
+                Vec3 toEye = eyePos.subtract(center);
+                double horizLen = Math.hypot(toEye.x, toEye.z);
+                if (horizLen > 1.0e-4) {
+                    double halfW = (box.maxX - box.minX) * 0.32;
+                    double halfD = (box.maxZ - box.minZ) * 0.32;
+                    wx = Mth.lerp(0.35, wx, center.x + (toEye.x / horizLen) * halfW);
+                    wz = Mth.lerp(0.35, wz, center.z + (toEye.z / horizLen) * halfD);
+                }
+            }
+
+            if (!isAirborne && eyePos.y < box.minY + 0.4) {
                 wy = Math.min(wy, box.maxY - 0.12);
             }
             return new Vec3(wx, wy, wz);
@@ -729,7 +929,7 @@ public class KoprotRotation implements MinecraftAccess {
     }
 
     // =========================================================================
-    // 4. Модуляция окна атаки (снятие фиксации + перелёт + остаточный дрейф)
+    // 4. Модуляция окна атаки (снятие фиксации + перелёт + промах каждые 14 ударов)
     // =========================================================================
     private static final class AttackWindowModulator {
         private final Random random;
@@ -758,20 +958,20 @@ public class KoprotRotation implements MinecraftAccess {
         void onAttackExecuted(float lastDy, float lastDp, BiomechanicalDriftEngine drift) {
             if (random.nextFloat() < drift.overshootProbability) {
                 float dirYaw = Math.abs(lastDy) > 0.15f ? Math.signum(lastDy) : (random.nextBoolean() ? 1.0f : -1.0f);
-                float mag = 0.85f + random.nextFloat() * 1.45f;
+                float mag = 0.70f + random.nextFloat() * 1.15f;
                 overshootYawOffset = dirYaw * mag;
-                overshootPitchOffset = (float) random.nextGaussian() * 0.35f;
-                recoveryTicksRemaining = 3 + random.nextInt(3);
+                overshootPitchOffset = (float) random.nextGaussian() * 0.22f;
+                recoveryTicksRemaining = 2 + random.nextInt(2);
             }
-            postAttackDriftYaw = (float) random.nextGaussian() * 0.45f;
-            postAttackDriftPitch = (float) random.nextGaussian() * 0.18f;
+            postAttackDriftYaw = (float) random.nextGaussian() * 0.38f;
+            postAttackDriftPitch = (float) random.nextGaussian() * 0.12f;
         }
 
         void onSwingMiss(BiomechanicalDriftEngine drift) {
             float dirYaw = random.nextBoolean() ? 1.0f : -1.0f;
-            overshootYawOffset = dirYaw * (1.2f + drift.fatigueLevel * 1.1f);
-            overshootPitchOffset = (float) random.nextGaussian() * 0.40f;
-            recoveryTicksRemaining = 4 + random.nextInt(2);
+            overshootYawOffset = dirYaw * (0.95f + drift.fatigueLevel * 0.85f);
+            overshootPitchOffset = (float) random.nextGaussian() * 0.25f;
+            recoveryTicksRemaining = 2 + random.nextInt(2);
         }
 
         float[] modulateTarget(
@@ -781,43 +981,49 @@ public class KoprotRotation implements MinecraftAccess {
                 float targetPitch,
                 boolean inAttackWindow,
                 BiomechanicalDriftEngine drift,
-                float sessionRisk
+                float sessionRisk,
+                float forcedMissYaw,
+                float forcedMissPitch
         ) {
             float yawErr = Mth.wrapDegrees(targetYaw - currentYaw);
 
-            if (inAttackWindow && recoveryTicksRemaining == 0 && Math.abs(yawErr) > 3.5f && Math.abs(yawErr) < 16.0f) {
-                if (random.nextFloat() < drift.overshootProbability * 0.45f) {
-                    overshootYawOffset = Math.signum(yawErr) * (0.75f + random.nextFloat() * 0.95f);
-                    overshootPitchOffset = (float) random.nextGaussian() * 0.25f;
-                    recoveryTicksRemaining = 2 + random.nextInt(2);
+            if (forcedMissYaw == 0.0f
+                    && inAttackWindow
+                    && recoveryTicksRemaining == 0
+                    && Math.abs(yawErr) > 4.0f
+                    && Math.abs(yawErr) < 18.0f) {
+                if (random.nextFloat() < drift.overshootProbability * 0.40f) {
+                    overshootYawOffset = Math.signum(yawErr) * (0.65f + random.nextFloat() * 0.80f);
+                    overshootPitchOffset = (float) random.nextGaussian() * 0.18f;
+                    recoveryTicksRemaining = 2;
                 }
             }
 
             if (recoveryTicksRemaining > 0) {
                 recoveryTicksRemaining--;
-                overshootYawOffset *= 0.62f;
-                overshootPitchOffset *= 0.58f;
+                overshootYawOffset *= 0.55f;
+                overshootPitchOffset *= 0.52f;
             } else {
-                overshootYawOffset *= 0.40f;
-                overshootPitchOffset *= 0.40f;
+                overshootYawOffset *= 0.35f;
+                overshootPitchOffset *= 0.35f;
             }
 
-            postAttackDriftYaw = postAttackDriftYaw * 0.86f + (float) random.nextGaussian() * 0.06f;
-            postAttackDriftPitch = postAttackDriftPitch * 0.84f + (float) random.nextGaussian() * 0.025f;
+            postAttackDriftYaw = postAttackDriftYaw * 0.82f + (float) random.nextGaussian() * 0.05f;
+            postAttackDriftPitch = postAttackDriftPitch * 0.80f + (float) random.nextGaussian() * 0.018f;
 
-            float riskBoost = sessionRisk > 0.35f ? 1.25f : 1.0f;
-            float outYaw = targetYaw + (overshootYawOffset + postAttackDriftYaw) * riskBoost;
+            float riskBoost = sessionRisk > 0.35f ? 1.20f : 1.0f;
+            float outYaw = targetYaw + (overshootYawOffset + postAttackDriftYaw) * riskBoost + forcedMissYaw;
             float outPitch = Mth.clamp(
-                    targetPitch + (overshootPitchOffset + postAttackDriftPitch) * riskBoost,
+                    targetPitch + (overshootPitchOffset + postAttackDriftPitch) * riskBoost + forcedMissPitch,
                     -89.9f,
                     89.9f
             );
             return new float[]{outYaw, outPitch};
         }
 
-        float getFixationMultiplier(boolean inAttackWindow) {
-            if (inAttackWindow || recoveryTicksRemaining > 0) {
-                return 0.18f;
+        float getFixationMultiplier(boolean inAttackWindow, boolean applyingForcedMiss) {
+            if (inAttackWindow || recoveryTicksRemaining > 0 || applyingForcedMiss) {
+                return 0.12f;
             }
             return 1.0f;
         }
@@ -828,23 +1034,57 @@ public class KoprotRotation implements MinecraftAccess {
     }
 
     // =========================================================================
-    // 5. Двухступенчатый Minimum-Jerk контроллер (forearm + wrist)
+    // 5. Быстрый легитный контроллер на базе:
+    //    - Закона Фиттса: MT = a + b * log2(D / W + 1)
+    //    - Асимметричного Minimum-Jerk профиля: s(tau') = 10*tau'^3 - 15*tau'^4 + 6*tau'^5
+    //    - Сигнал-зависимого шума (Harris & Wolpert): sigma(w) = sigma0 + k * |w|
+    //    - Вариативности параметров между поддвижениями ("небольшая разница")
     // =========================================================================
     private static final class MinimumJerkMotorController {
+        private final Random random;
         private float forearmVelYaw;
         private float forearmVelPitch;
         private float wristVelYaw;
         private float wristVelPitch;
-        private float accYaw;
-        private float accPitch;
+        private float prevStepYaw;
+        private float prevStepPitch;
+
+        // Индивидуальные параметры текущего поддвижения для естественной разницы кривых скорости
+        private float submovementDurationScale = 1.0f;
+        private float submovementSkewGamma = 0.88f;
+        private float submovementArcCurvature = 0.03f;
+        private float submovementPhase = 0.0f;
+        private float lastCommandedDist = 0.0f;
+
+        MinimumJerkMotorController(Random random) {
+            this.random = random;
+            onNewSubmovement(random);
+        }
+
+        void syncPosition(float yaw, float pitch) {
+            // Сохраняем инерцию кисти, но обнуляем устаревшее ускорение при внешней синхронизации
+            prevStepYaw *= 0.35f;
+            prevStepPitch *= 0.35f;
+        }
 
         void reset(float yaw, float pitch) {
             forearmVelYaw = 0.0f;
             forearmVelPitch = 0.0f;
             wristVelYaw = 0.0f;
             wristVelPitch = 0.0f;
-            accYaw = 0.0f;
-            accPitch = 0.0f;
+            prevStepYaw = 0.0f;
+            prevStepPitch = 0.0f;
+            submovementPhase = 0.0f;
+            lastCommandedDist = 0.0f;
+            onNewSubmovement(random);
+        }
+
+        void onNewSubmovement(Random rnd) {
+            // Небольшая разница в длительности (±12%), асимметрии пика скорости и дуге кисти
+            submovementDurationScale = Mth.clamp(1.0f + (float) rnd.nextGaussian() * 0.085f, 0.84f, 1.18f);
+            submovementSkewGamma = Mth.clamp(0.88f + (float) rnd.nextGaussian() * 0.045f, 0.78f, 0.98f);
+            submovementArcCurvature = (float) rnd.nextGaussian() * 0.038f;
+            submovementPhase = 0.0f;
         }
 
         float[] step(
@@ -852,44 +1092,113 @@ public class KoprotRotation implements MinecraftAccess {
                 float currentPitch,
                 float targetYaw,
                 float targetPitch,
+                float angularTargetWidth,
                 BiomechanicalDriftEngine drift,
-                float fixationMultiplier
+                float fixationMultiplier,
+                boolean isAirborne,
+                boolean sharpTransition,
+                Random rnd
         ) {
             float errYaw = Mth.wrapDegrees(targetYaw - currentYaw);
             float errPitch = targetPitch - currentPitch;
             float angularDist = (float) Math.hypot(errYaw, errPitch);
 
-            float fixationDamping = 1.0f;
-            if (angularDist < 1.35f) {
-                float lockRatio = 1.0f - (angularDist / 1.35f);
-                fixationDamping = 1.0f - (drift.baseFixationStrength * fixationMultiplier * lockRatio * 0.65f);
+            if (angularDist < 0.04f) {
+                forearmVelYaw *= 0.3f;
+                forearmVelPitch *= 0.3f;
+                wristVelYaw *= 0.3f;
+                wristVelPitch *= 0.3f;
+                prevStepYaw = 0.0f;
+                prevStepPitch = 0.0f;
+                return new float[]{0.0f, 0.0f};
             }
 
-            float forearmShare = Mth.clamp((angularDist - 4.0f) / 28.0f, 0.15f, 0.85f);
-            float wristShare = 1.0f - forearmShare * 0.65f;
+            // Если появился новый крупный сдвиг цели — запускаем новое поддвижение с новыми параметрами
+            if (angularDist > lastCommandedDist + 4.5f) {
+                onNewSubmovement(rnd);
+            }
+            lastCommandedDist = angularDist;
+
+            // 1. Закон Фиттса: расчёт оптимального времени движения MT (в тиках)
+            float indexOfDifficulty = (float) (Math.log((angularDist / Math.max(2.0f, angularTargetWidth)) + 1.0) / Math.log(2.0));
+            float movementTimeTicks = (drift.fittsIntercept + drift.fittsSlope * indexOfDifficulty) * submovementDurationScale;
+            if (sharpTransition) {
+                movementTimeTicks *= 0.72f;
+            }
+            movementTimeTicks = Mth.clamp(movementTimeTicks, 1.05f, 5.2f);
+
+            // 2. Асимметричный Minimum-Jerk профиль: s(tau') = 10*tau'^3 - 15*tau'^4 + 6*tau'^5
+            submovementPhase = Mth.clamp(submovementPhase + (1.0f / movementTimeTicks), 0.18f, 1.0f);
+            float warpedTau = (float) Math.pow(submovementPhase, submovementSkewGamma);
+            float t2 = warpedTau * warpedTau;
+            float t3 = t2 * warpedTau;
+            float minJerkProgress = Mth.clamp(t3 * (10.0f + warpedTau * (-15.0f + 6.0f * warpedTau)), 0.38f, 1.0f);
+
+            // Двухзвенная модель (предплечье для больших углов + кисть для точной доводки)
+            float forearmShare = Mth.clamp((angularDist - 3.5f) / 26.0f, 0.18f, 0.88f);
+            float wristShare = 1.0f - forearmShare * 0.62f;
+
+            float pitchGainBoost = (isAirborne || sharpTransition) ? 1.32f : 0.95f;
 
             float desiredForearmVy = errYaw * drift.forearmResponsiveness * forearmShare;
-            float desiredForearmVp = errPitch * (drift.forearmResponsiveness * 0.82f) * forearmShare;
-            forearmVelYaw = Mth.lerp(0.38f, forearmVelYaw, desiredForearmVy);
-            forearmVelPitch = Mth.lerp(0.38f, forearmVelPitch, desiredForearmVp);
+            float desiredForearmVp = errPitch * (drift.forearmResponsiveness * pitchGainBoost) * forearmShare;
+            forearmVelYaw = Mth.lerp(0.62f, forearmVelYaw, desiredForearmVy);
+            forearmVelPitch = Mth.lerp(0.65f, forearmVelPitch, desiredForearmVp);
 
             float desiredWristVy = errYaw * drift.wristResponsiveness * wristShare;
-            float desiredWristVp = errPitch * (drift.wristResponsiveness * 0.78f) * wristShare;
-            wristVelYaw = Mth.lerp(0.52f, wristVelYaw, desiredWristVy);
-            wristVelPitch = Mth.lerp(0.52f, wristVelPitch, desiredWristVp);
+            float desiredWristVp = errPitch * (drift.wristResponsiveness * pitchGainBoost) * wristShare;
+            wristVelYaw = Mth.lerp(0.74f, wristVelYaw, desiredWristVy);
+            wristVelPitch = Mth.lerp(0.76f, wristVelPitch, desiredWristVp);
 
-            float combinedVy = (forearmVelYaw + wristVelYaw) * fixationDamping;
-            float combinedVp = (forearmVelPitch + wristVelPitch) * fixationDamping;
+            // Смешиваем биомеханическую инерцию звеньев с траекторией Minimum-Jerk
+            float kinematicVy = (forearmVelYaw + wristVelYaw) * 0.45f + (errYaw * minJerkProgress) * 0.55f;
+            float kinematicVp = (forearmVelPitch + wristVelPitch) * 0.45f + (errPitch * minJerkProgress) * 0.55f;
 
-            float targetAccYaw = combinedVy - accYaw;
-            float targetAccPitch = combinedVp - accPitch;
-            float maxJerkYaw = 3.8f + angularDist * 0.18f;
-            float maxJerkPitch = 2.6f + angularDist * 0.12f;
+            // 3. Естественная кривизна дуги кисти (cross-axis coupling) при горизонтальных разворотах
+            if (!isAirborne && angularDist > 5.0f) {
+                float arcBell = (float) Math.sin(Math.PI * warpedTau);
+                kinematicVp += Math.abs(kinematicVy) * submovementArcCurvature * arcBell;
+            }
 
-            accYaw += Mth.clamp(targetAccYaw, -maxJerkYaw, maxJerkYaw) * 0.72f;
-            accPitch += Mth.clamp(targetAccPitch, -maxJerkPitch, maxJerkPitch) * 0.68f;
+            // Мягкое демпфирование только при сверхточном совпадении (< 0.85 град)
+            float fixationDamping = 1.0f;
+            if (angularDist < 0.85f) {
+                float lockRatio = 1.0f - (angularDist / 0.85f);
+                fixationDamping = 1.0f - (drift.baseFixationStrength * fixationMultiplier * lockRatio * 0.45f);
+            }
+            kinematicVy *= fixationDamping;
+            kinematicVp *= fixationDamping;
 
-            return new float[]{accYaw, accPitch};
+            // 4. Сигнал-зависимый шум (Harris & Wolpert): вариативность пропорциональна скорости движения
+            float speedMag = (float) Math.hypot(kinematicVy, kinematicVp);
+            if (speedMag > 1.2f) {
+                float sdnStd = drift.sdnGain * speedMag;
+                kinematicVy += Mth.clamp((float) rnd.nextGaussian() * sdnStd, -sdnStd * 2.0f, sdnStd * 2.0f);
+                if (!isAirborne) {
+                    kinematicVp += Mth.clamp((float) rnd.nextGaussian() * (sdnStd * 0.45f), -sdnStd, sdnStd);
+                }
+            }
+
+            // Ограничение рывка (Jerk limit) — высокое для быстрой доводки, но сглаживает 1-тиковые скачки
+            float maxJerkYaw = 14.0f + angularDist * 0.45f;
+            float maxJerkPitch = (isAirborne || sharpTransition)
+                    ? (12.0f + angularDist * 0.42f)
+                    : (7.5f + angularDist * 0.28f);
+
+            float outDy = prevStepYaw + Mth.clamp(kinematicVy - prevStepYaw, -maxJerkYaw, maxJerkYaw) * 0.88f;
+            float outDp = prevStepPitch + Mth.clamp(kinematicVp - prevStepPitch, -maxJerkPitch, maxJerkPitch) * 0.88f;
+
+            // Не перелетаем цель за один шаг, если не запланирован осознанный overshoot/miss
+            if (Math.abs(outDy) > Math.abs(errYaw) && Math.signum(outDy) == Math.signum(errYaw) && Math.abs(errYaw) > 0.5f) {
+                outDy = Mth.lerp(0.75f, outDy, errYaw);
+            }
+            if (Math.abs(outDp) > Math.abs(errPitch) && Math.signum(outDp) == Math.signum(errPitch) && Math.abs(errPitch) > 0.4f) {
+                outDp = Mth.lerp(0.80f, outDp, errPitch);
+            }
+
+            prevStepYaw = outDy;
+            prevStepPitch = outDp;
+            return new float[]{outDy, outDp};
         }
     }
 
@@ -910,17 +1219,19 @@ public class KoprotRotation implements MinecraftAccess {
             p1 = p2 = 0.0f;
         }
 
-        float[] sample(BiomechanicalDriftEngine drift, boolean inAttackWindow) {
-            float windowGain = inAttackWindow ? 1.22f : 0.90f;
+        float[] sample(BiomechanicalDriftEngine drift, boolean inAttackWindow, boolean isAirborne) {
+            float windowGain = inAttackWindow ? 1.15f : 0.85f;
+            // В прыжке вертикальный микротремор минимален, чтобы прицел ровно держал голову/шею
+            float pitchAirborneScale = isAirborne ? 0.15f : 1.0f;
 
             float epsYaw = (float) random.nextGaussian() * drift.tremorAmplitudeYaw * windowGain;
-            float epsPitch = (float) random.nextGaussian() * drift.tremorAmplitudePitch * windowGain;
+            float epsPitch = (float) random.nextGaussian() * drift.tremorAmplitudePitch * windowGain * pitchAirborneScale;
 
             float nextYaw = drift.arPhi1 * y1 + drift.arPhi2 * y2 + epsYaw;
-            float nextPitch = drift.arPhi1 * p1 + drift.arPhi2 * p2 + epsPitch;
+            float nextPitch = (drift.arPhi1 * p1 + drift.arPhi2 * p2) * pitchAirborneScale + epsPitch;
 
-            nextYaw = Mth.clamp(nextYaw, -1.25f, 1.25f);
-            nextPitch = Mth.clamp(nextPitch, -0.55f, 0.55f);
+            nextYaw = Mth.clamp(nextYaw, -1.15f, 1.15f);
+            nextPitch = Mth.clamp(nextPitch, isAirborne ? -0.08f : -0.45f, isAirborne ? 0.08f : 0.45f);
 
             y2 = y1;
             y1 = nextYaw;
@@ -932,7 +1243,7 @@ public class KoprotRotation implements MinecraftAccess {
     }
 
     // =========================================================================
-    // 7. Защита вертикальной дисперсии и автокорреляции первого лага
+    // 7. Защита вертикальной динамики (в прыжке не душит pitch, убирает качели вверх-вниз)
     // =========================================================================
     private static final class PitchDynamicsGuard {
         private static final int WINDOW = 32;
@@ -947,16 +1258,30 @@ public class KoprotRotation implements MinecraftAccess {
             prevFilteredPitch = 0.0f;
         }
 
-        float filterPitchDelta(float deltaYaw, float deltaPitch) {
-            float maxVerticalRatio = Math.abs(deltaYaw) < 0.8f ? 0.45f : 0.75f;
-            float bound = Math.max(0.28f, Math.abs(deltaYaw) * maxVerticalRatio);
-            float clamped = Mth.clamp(deltaPitch, -bound, bound);
+        float filterPitchDelta(float deltaYaw, float deltaPitch, boolean isAirborne, boolean sharpTransition) {
+            float clamped;
+            if (isAirborne || sharpTransition) {
+                // В прыжке разрешаем полный ход pitch для компенсации дуги прыжка и фиксации на голове/шее,
+                // но гасим паразитные знакопеременные микродёрганья (вверх-вниз)
+                clamped = Mth.clamp(deltaPitch, -14.0f, 14.0f);
+                if (isAirborne
+                        && !sharpTransition
+                        && Math.signum(clamped) != Math.signum(prevFilteredPitch)
+                        && Math.abs(clamped) < 0.85f
+                        && Math.abs(prevFilteredPitch) < 0.85f) {
+                    clamped *= 0.20f;
+                }
+            } else {
+                float maxVerticalRatio = Math.abs(deltaYaw) < 0.8f ? 0.65f : 0.92f;
+                float bound = Math.max(0.65f, Math.abs(deltaYaw) * maxVerticalRatio);
+                clamped = Mth.clamp(deltaPitch, -bound, bound);
+            }
 
             ring[index] = clamped;
             index = (index + 1) % WINDOW;
             count = Math.min(count + 1, WINDOW);
 
-            if (count >= 12) {
+            if (!isAirborne && !sharpTransition && count >= 12) {
                 float mean = 0.0f;
                 for (int i = 0; i < count; i++) {
                     mean += ring[i];
@@ -973,15 +1298,9 @@ public class KoprotRotation implements MinecraftAccess {
                         cov1 += d0 * d1;
                     }
                 }
-                float std = (float) Math.sqrt(var / count);
                 float lag1 = var > 1.0e-5f ? (cov1 / var) : 0.5f;
-
-                if (std > 0.45f && Math.abs(clamped) < 1.1f) {
-                    clamped *= (0.45f / std);
-                }
-
-                if (lag1 < 0.32f) {
-                    clamped = Mth.lerp(0.35f, clamped, prevFilteredPitch);
+                if (lag1 < 0.28f) {
+                    clamped = Mth.lerp(0.28f, clamped, prevFilteredPitch);
                 }
             }
 
@@ -1056,12 +1375,12 @@ public class KoprotRotation implements MinecraftAccess {
         private final boolean[] atkRing = new boolean[WINDOW];
         private int idx = 0;
         private int count = 0;
-        private float emaRisk = 0.12f;
+        private float emaRisk = 0.10f;
 
         void reset() {
             idx = 0;
             count = 0;
-            emaRisk = 0.12f;
+            emaRisk = 0.10f;
         }
 
         void recordTick(float dy, float dp, boolean attack) {
@@ -1083,11 +1402,9 @@ public class KoprotRotation implements MinecraftAccess {
 
         private void evaluateWindow() {
             int frozenTicksBeforeAttack = 0;
-            float sumAbsPitch = 0.0f;
 
             for (int i = 0; i < WINDOW; i++) {
                 int pos = (idx + i) % WINDOW;
-                sumAbsPitch += Math.abs(dpRing[pos]);
                 if (atkRing[pos] && i >= 3) {
                     for (int k = 1; k <= 3; k++) {
                         int prev = (idx + i - k) % WINDOW;
@@ -1099,8 +1416,7 @@ public class KoprotRotation implements MinecraftAccess {
             }
 
             float freezePenalty = frozenTicksBeforeAttack * 0.12f;
-            float pitchPenalty = Math.max(0.0f, (sumAbsPitch / WINDOW) - 0.55f) * 0.35f;
-            float instantRisk = Mth.clamp(0.08f + freezePenalty + pitchPenalty, 0.02f, 0.95f);
+            float instantRisk = Mth.clamp(0.08f + freezePenalty, 0.02f, 0.95f);
             emaRisk = emaRisk * 0.85f + instantRisk * 0.15f;
         }
 
