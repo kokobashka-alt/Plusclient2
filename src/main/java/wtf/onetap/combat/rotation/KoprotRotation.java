@@ -810,7 +810,11 @@ public class KoprotRotation implements MinecraftAccess {
         private static final double ANCHOR_SPREAD_XZ = 0.045;
         private static final double ANCHOR_SPREAD_Y = 0.030;
         private static final double ANCHOR_Y_GROUND = 0.72;
-        private static final double ANCHOR_Y_AIR = 0.76;
+        // В прыжке цель — голова (центр головы игрока ~0,90 высоты AABB)
+        private static final double HEAD_Y = 0.90;
+        private static final double HEAD_SPREAD_Y = 0.025;
+        private static final int JUMP_BLEND_MIN_TICKS = 6;
+        private static final int JUMP_BLEND_SPAN_TICKS = 5;
         private static final double DRIFT_AMP_XZ = 0.006;
         private static final double DRIFT_AMP_Y = 0.004;
         private static final int RETARGET_MIN_TICKS = 60;
@@ -825,6 +829,8 @@ public class KoprotRotation implements MinecraftAccess {
         private float splineRate = 0.065f;
         private float postHitFollowBiasX = 0.0f;
         private float postHitFollowBiasY = 0.0f;
+        // 1.0 на земле (кэп по нижней части цели выше игрока активен), 0.0 в воздухе; меняется плавно
+        private double lowerCapWeight = 1.0;
 
         HermiteSurfaceScanner(Random random) {
             this.random = random;
@@ -840,18 +846,21 @@ public class KoprotRotation implements MinecraftAccess {
             v1 = Vec3.ZERO;
             splineT = 1.0f;
             splineRate = 0.065f;
+            lowerCapWeight = 1.0;
             postHitFollowBiasX = 0.0f;
             postHitFollowBiasY = 0.0f;
         }
 
         void onTargetAcquired(Random rnd, boolean isAirborne) {
-            p0 = new Vec3(0.50, isAirborne ? ANCHOR_Y_AIR : ANCHOR_Y_GROUND, 0.50);
+            p0 = new Vec3(0.50, isAirborne ? HEAD_Y : ANCHOR_Y_GROUND, 0.50);
             v0 = Vec3.ZERO;
             scheduleNextSpline(rnd, isAirborne, ANCHOR_SPREAD_XZ);
         }
 
         void onJumpPhaseChanged(boolean isAirborne, Random rnd) {
-            // Точка наводки в прыжке не переизбирается: смена фазы не должна давать нового «поинта»
+            // Отрыв/приземление: быстрый, но плавный переход якоря между грудью (земля) и головой (воздух)
+            scheduleNextSpline(rnd, isAirborne, ANCHOR_SPREAD_XZ);
+            splineRate = 1.0f / (JUMP_BLEND_MIN_TICKS + rnd.nextInt(JUMP_BLEND_SPAN_TICKS));
 
         }
 
@@ -872,14 +881,13 @@ public class KoprotRotation implements MinecraftAccess {
             double nx = Mth.clamp(0.50 + rnd.nextGaussian() * spreadXZ, 0.40, 0.60);
             double nz = Mth.clamp(0.50 + rnd.nextGaussian() * spreadXZ, 0.40, 0.60);
 
-            // Как в боях в яме и на открытой местности во втором видео:
-            // в воздухе прицел держит линию грудь-шея-голова (0.68..0.86),
-            // на земле плавно гуляет по груди/плечам/верхнему торсу (0.56..0.82)
-            double baseHeight = isAirborne ? ANCHOR_Y_AIR : ANCHOR_Y_GROUND;
+            // В воздухе якорь только на голове (0.84..0.96), на земле — верхняя часть торса (0.62..0.80)
+            double baseHeight = isAirborne ? HEAD_Y : ANCHOR_Y_GROUND;
+            double heightSpread = isAirborne ? HEAD_SPREAD_Y : ANCHOR_SPREAD_Y;
             double ny = Mth.clamp(
-                    baseHeight + rnd.nextGaussian() * ANCHOR_SPREAD_Y,
-                    isAirborne ? 0.68 : 0.62,
-                    isAirborne ? 0.84 : 0.80
+                    baseHeight + rnd.nextGaussian() * heightSpread,
+                    isAirborne ? 0.84 : 0.62,
+                    isAirborne ? 0.96 : 0.80
             );
 
             p1 = new Vec3(nx, ny, nz);
@@ -924,8 +932,8 @@ public class KoprotRotation implements MinecraftAccess {
             double relLeadX = Mth.clamp(relVel.x * 0.10, -0.06, 0.06);
             double relLeadZ = Mth.clamp(relVel.z * 0.10, -0.06, 0.06);
 
-            double minY = isAirborne ? 0.70 : 0.50;
-            double maxY = isAirborne ? 0.93 : 0.88;
+            double minY = isAirborne ? 0.82 : 0.50;
+            double maxY = isAirborne ? 0.97 : 0.88;
 
             double normX = Mth.clamp(splinePos.x + ox + relLeadX + postHitFollowBiasX, 0.20, 0.80);
             double normY = Mth.clamp(splinePos.y + oy + postHitFollowBiasY, minY, maxY);
@@ -950,10 +958,11 @@ public class KoprotRotation implements MinecraftAccess {
 
             // Если противник выше игрока (например, подпрыгнул или стоит на блоке) —
             // естественно целимся в нижнюю/среднюю часть хитбокса, как на видео при выходе из ямы
+            lowerCapWeight = isAirborne ? Math.max(0.0, lowerCapWeight - 0.15) : Math.min(1.0, lowerCapWeight + 0.15);
             double heightDelta = box.minY - eyePos.y;
-            if (heightDelta > 0.35) {
+            if (heightDelta > 0.35 && lowerCapWeight > 0.0) {
                 double lowerCapY = Mth.lerp(0.42, box.minY, box.maxY);
-                wy = Math.min(wy, lowerCapY);
+                wy = Mth.lerp(lowerCapWeight, wy, Math.min(wy, lowerCapY));
             }
 
             return new Vec3(wx, wy, wz);
