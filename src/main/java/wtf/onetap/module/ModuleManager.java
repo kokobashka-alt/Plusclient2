@@ -391,7 +391,7 @@ public class ModuleManager {
          new AimAssist(),
          new TriggerBot(),
          new AntiTotemExploit(),
-         new TalismanIndication(),
+         new TalismanIndication()
          
       );
    }
