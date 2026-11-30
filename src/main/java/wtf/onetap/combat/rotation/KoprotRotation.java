@@ -11,25 +11,24 @@ import net.minecraft.world.phys.Vec3;
 import wtf.onetap.util.MinecraftAccess;
 
 /**
- * koprot (v3.0 Human Stroke-and-Coast + Minimum-Jerk + Broadband AR(2) + Pitch Deadband)
+ * koprot (v3.1 Unified Single-File Engine: Stroke-and-Coast + Minimum-Jerk +
+ * Continuous AR(2) Tremor with Boundary Reflection + Speed-Coupled AABB Drift + Post-GCD Raycast)
  *
- * Архитектура против ИИ-античитов на датасетах (Shard 2 / Shard Pro / Grim / Polar):
- * 1. Отказ от синусоидальных треморов и периодических волн -> широкополосный затухающий AR(2)-процесс
- *    без пиков в спектре Фурье (FFT) и без пилообразных ±1 GCD осцилляций.
- * 2. Моторика 3-го порядка (Minimum-Jerk) с ограничением рывка (jerk) и без детерминированного
- *    провала жёсткости на 17-м тике (после удара), который палился в 32-тиковом окне Shard.
- * 3. Импульсно-паузовая кинематика (Stroke-and-Coast): после наведения на корпус рука делает
- *    естественные паузы (2-6 тиков с нулевой дельтой мыши, доводка стрейфом WASD) вместо
- *    непрерывного микро-трекинга каждый тик.
- * 4. Вертикальный deadband по Pitch: при прыжках цели прицел не отслеживает синусоиду Y потиково,
- *    оставляя deltaPitch == 0 на большинстве тиков, как у реальных игроков.
- * 5. Медленный дрейф биопрофиля на масштабе минут (усталость/смена хвата) + естественные промахи
- *    при резком реверсе стрейфа противника.
+ * Полностью автономный однофайловый класс ротации без вспомогательных файлов:
+ * 1. Непрерывный широкополосный AR(2)-тремор с мягким отражением от границ коридора
+ *    (не обнуляется на хитбоксе и в тик удара, без синусоидальных пиков в FFT).
+ * 2. Моторика 3-го порядка (Minimum-Jerk) с разной жёсткостью на хитбоксе и при довороте,
+ *    ограничением рывка (jerk), инерцией сопровождения (follow-through) и микро-перелётами.
+ * 3. Импульсно-паузовая кинематика (Stroke-and-Coast) + вертикальный deadband по Pitch.
+ * 4. Анатомический мультипоинт корпуса с непрерывным дрейфом точки от скорости цели
+ *    и фильтрацией вертикальных прыжков.
+ * 5. Квантование под сетку чувствительности мыши (GCD) + raycast по внутреннему контуру AABB
+ *    и вариативная задержка реакции клика 0..1 тик.
  */
 public class KoprotRotation {
 
     // =========================================================================
-    // 0. ШИРОКОПОЛОСНЫЙ АВТОРЕГРЕССИОННЫЙ ПРОЦЕСС AR(2) (БЕЗ ПЕРИОДИЧНОСТИ)
+    // 0. ШИРОКОПОЛОСНЫЙ АВТОРЕГРЕССИОННЫЙ ПРОЦЕСС AR(2) С ОТРАЖЕНИЕМ ГРАНИЦ
     // =========================================================================
 
     private static final class DampedAR2Process {
@@ -59,11 +58,17 @@ public class KoprotRotation {
         }
 
         double next(double scale) {
-            double eps = this.random.nextGaussian() * this.sigma * scale;
-            double nextVal = this.phi1 * this.x1 + this.phi2 * this.x2 + eps;
-            // Защита от выбросов > 3.5 sigma
-            double maxBound = Math.max(0.05, this.sigma * scale * 4.5);
-            nextVal = Mth.clamp(nextVal, -maxBound, maxBound);
+            double stepSigma = this.sigma * scale;
+            double eps = this.random.nextGaussian() * stepSigma;
+            double maxBound = Math.max(0.045, stepSigma * 3.8);
+
+            // Мягкое отражение инновации к центру при приближении к границе коридора
+            double predicted = this.phi1 * this.x1 + this.phi2 * this.x2;
+            if (Math.abs(predicted + eps) > maxBound) {
+                eps = -Math.copySign(Math.abs(eps), predicted);
+            }
+
+            double nextVal = Mth.clamp(predicted + eps, -maxBound, maxBound);
             this.x2 = this.x1;
             this.x1 = nextVal;
             return nextVal;
@@ -117,7 +122,8 @@ public class KoprotRotation {
         public int maxDrainIntervalHits = 11;
         public double overshootProbability = 0.21;
         public double undershootProbability = 0.18;
-        public double arTremorSigmaDeg = 0.036;
+        public double arTremorSigmaDeg = 0.038;
+        public double hitboxSafeInsetBlocks = 0.015;
     }
 
     // =========================================================================
@@ -136,11 +142,11 @@ public class KoprotRotation {
         double personalCoastScale = 1.0;
         double personalPitchDeadbandScale = 1.0;
         double personalClickKickScale = 1.0;
-        double arPhi1 = 0.54;
+        double arPhi1 = 0.56;
         double arPhi2 = -0.18;
         int sessionTicks = 0;
 
-        void randomize(Random rng, BiomechanicalConfig cfg) {
+        void randomize(Random rng) {
             this.dominantHandSign = rng.nextFloat() < 0.85F ? 1.0 : -1.0;
             double handAsymmetry = 0.05 + rng.nextDouble() * 0.07;
             if (this.dominantHandSign > 0) {
@@ -153,27 +159,23 @@ public class KoprotRotation {
 
             this.forearmGainBias = 0.92 + rng.nextDouble() * 0.16;
             this.wristGainBias = 0.91 + rng.nextDouble() * 0.18;
-            this.preferredElevationBias = -0.10 + rng.nextDouble() * 0.22;
+            this.preferredElevationBias = -0.06 + rng.nextDouble() * 0.22;
             this.preferredAzimuthBias = -0.18 + rng.nextDouble() * 0.36;
             this.personalArcCurvature = this.dominantHandSign * (0.05 + rng.nextDouble() * 0.08);
             this.personalCoastScale = 0.86 + rng.nextDouble() * 0.30;
             this.personalPitchDeadbandScale = 0.85 + rng.nextDouble() * 0.32;
             this.personalClickKickScale = 0.72 + rng.nextDouble() * 0.48;
-            this.arPhi1 = 0.46 + rng.nextDouble() * 0.16;
+            this.arPhi1 = 0.48 + rng.nextDouble() * 0.16;
             this.arPhi2 = -(0.12 + rng.nextDouble() * 0.12);
             this.sessionTicks = 0;
         }
 
-        /**
-         * Плавный дрейф параметров раз в ~8 секунд (160 тиков), чтобы не ломать
-         * локальную связность 32-тикового окна, но менять статистику между боями.
-         */
         void driftSlowly(Random rng) {
             this.sessionTicks++;
             if (this.sessionTicks % 160 == 0) {
                 this.forearmGainBias = Mth.clamp(this.forearmGainBias + rng.nextGaussian() * 0.015, 0.88, 1.12);
                 this.wristGainBias = Mth.clamp(this.wristGainBias + rng.nextGaussian() * 0.016, 0.87, 1.14);
-                this.preferredElevationBias = Mth.clamp(this.preferredElevationBias + rng.nextGaussian() * 0.025, -0.18, 0.20);
+                this.preferredElevationBias = Mth.clamp(this.preferredElevationBias + rng.nextGaussian() * 0.025, -0.16, 0.22);
                 this.preferredAzimuthBias = Mth.clamp(this.preferredAzimuthBias + rng.nextGaussian() * 0.030, -0.26, 0.26);
                 this.personalCoastScale = Mth.clamp(this.personalCoastScale + rng.nextGaussian() * 0.03, 0.80, 1.24);
                 this.personalPitchDeadbandScale = Mth.clamp(this.personalPitchDeadbandScale + rng.nextGaussian() * 0.035, 0.80, 1.25);
@@ -212,6 +214,7 @@ public class KoprotRotation {
     private int ticksOnTarget = 0;
     private int ticksSinceLeftTarget = 99;
     private int requiredConfirmTicks = 0;
+    private int pendingClickJitterTicks = -1;
     private int totalHitsInEngagement = 0;
     private int nextPlannedDrainHit = 7;
     private int bufferDrainTicksRemaining = 0;
@@ -237,10 +240,10 @@ public class KoprotRotation {
         this.config = config != null ? config : new BiomechanicalConfig();
         this.random = new Random(seed);
         this.persona = new SessionBioPersona();
-        this.persona.randomize(this.random, this.config);
+        this.persona.randomize(this.random);
 
         this.perceptionBuffer = new VisuomotorPerceptionBuffer(this.random, this.config);
-        this.multipointSelector = new TorsoMultipointSelector(this.random, this.config, this.persona);
+        this.multipointSelector = new TorsoMultipointSelector(this.random, this.persona);
         this.fixationController = new FixationCoastController(this.random, this.config, this.persona);
         this.overshootController = new OvershootCorrectionController(this.random, this.config, this.persona);
         this.motorController = new MinimumJerkMotorController(this.random, this.config, this.persona);
@@ -260,6 +263,7 @@ public class KoprotRotation {
         this.ticksOnTarget = 0;
         this.ticksSinceLeftTarget = 99;
         this.requiredConfirmTicks = 0;
+        this.pendingClickJitterTicks = -1;
         this.totalHitsInEngagement = 0;
         this.nextPlannedDrainHit = this.config.minDrainIntervalHits
                 + this.random.nextInt(Math.max(1, this.config.maxDrainIntervalHits - this.config.minDrainIntervalHits + 1));
@@ -269,7 +273,7 @@ public class KoprotRotation {
         this.disengageTicksRemaining = 0;
         this.lastHadTarget = false;
 
-        this.persona.randomize(this.random, this.config);
+        this.persona.randomize(this.random);
         this.perceptionBuffer.reset();
         this.multipointSelector.reset();
         this.fixationController.reset();
@@ -314,6 +318,7 @@ public class KoprotRotation {
             this.engagementTicks = 0;
             this.ticksOnTarget = 0;
             this.ticksSinceLeftTarget = 99;
+            this.pendingClickJitterTicks = -1;
             if (this.lastHadTarget) {
                 startSeamlessDisengage();
             }
@@ -329,9 +334,10 @@ public class KoprotRotation {
             this.engagementTicks = 0;
             this.ticksOnTarget = 0;
             this.ticksSinceLeftTarget = 99;
+            this.pendingClickJitterTicks = -1;
             this.fixationController.reset();
             if (this.ticksSinceAttack > 120) {
-                this.persona.randomize(this.random, this.config);
+                this.persona.randomize(this.random);
                 this.multipointSelector.reset();
                 this.overshootController.reset();
                 this.motorController.reset();
@@ -346,14 +352,16 @@ public class KoprotRotation {
         Vec3 perceivedOrigin = this.perceptionBuffer.getPerceivedTargetOrigin(target);
         AABB perceivedBox = this.perceptionBuffer.getPerceivedBoundingBox(target, perceivedOrigin);
         double laggedFacingYawRad = this.perceptionBuffer.getPerceivedFacingYawRad(player, perceivedBox);
+        double targetHorizSpeed = this.perceptionBuffer.getObservedHorizontalSpeed();
 
-        // 2. Выбор анатомической точки на корпусе (без навязчивого трекинга прыжков по Y)
+        // 2. Выбор анатомической точки на корпусе с непрерывным дрейфом от скорости цели
         boolean drainActive = isBufferDrainActive();
         Vec3 aimPoint = this.multipointSelector.computeAimPoint(
                 player,
                 target,
                 perceivedBox,
                 laggedFacingYawRad,
+                targetHorizSpeed,
                 this.currentYaw,
                 this.currentPitch,
                 drainActive,
@@ -370,42 +378,20 @@ public class KoprotRotation {
         double baseErrorYaw = Mth.wrapDegrees(desiredYaw - this.currentYaw);
         double baseErrorPitch = desiredPitch - this.currentPitch;
 
-        // 3. Проверка реального наведения на хитбокс для тайминга клика и фиксации
-        boolean onRealHitbox = isCrosshairOnTarget(target, 6.0);
-        if (onRealHitbox) {
-            if (this.ticksOnTarget == 0) {
-                double entrySpeed = Math.hypot(this.lastAppliedDeltaYaw, this.lastAppliedDeltaPitch);
-                // После быстрого перевода (> 7 deg/tick) человеку нужно 1-2 тика на подтверждение клика
-                if (entrySpeed > 7.5 && this.random.nextFloat() < 0.65F) {
-                    this.requiredConfirmTicks = 1 + this.random.nextInt(2);
-                } else {
-                    this.requiredConfirmTicks = 0;
-                }
-            }
-            this.ticksOnTarget++;
-            this.ticksSinceLeftTarget = 0;
-        } else {
-            if (this.ticksOnTarget > 0) {
-                this.ticksSinceLeftTarget = 1;
-            } else if (this.ticksSinceLeftTarget < 99) {
-                this.ticksSinceLeftTarget++;
-            }
-            this.ticksOnTarget = 0;
-            this.requiredConfirmTicks = 0;
-        }
+        // 3. Проверка наведения на внутренний контур хитбокса до шага доводки
+        boolean onRealHitboxBeforeStep = isCrosshairOnTarget(target, 6.0);
 
         // 4. Контроллер импульсов и естественных пауз фиксации (Stroke-and-Coast)
         CoastDecision coast = this.fixationController.evaluate(
                 baseErrorYaw,
                 baseErrorPitch,
-                onRealHitbox,
+                onRealHitboxBeforeStep,
                 this.perceptionBuffer.wasRecentStrafeReversal(),
                 drainActive,
                 this.cognitiveState
         );
 
         if (coast.isCoasting) {
-            // Во время фиксации прицела рука не дёргает мышь каждый тик — доводка идёт стрейфом WASD
             this.motorController.decayDuringCoast();
             this.tremorGenerator.decayDuringCoast();
 
@@ -423,6 +409,7 @@ public class KoprotRotation {
                 this.lastAppliedDeltaPitch = 0.0;
             }
 
+            updateHitboxTrackingState(isCrosshairOnTarget(target, 6.0));
             recordTickToAuditor(this.attackPerformedThisTick);
             this.attackPerformedThisTick = false;
             updateAuditDrainState();
@@ -442,15 +429,18 @@ public class KoprotRotation {
         boolean imminentAttack = isAttackImminent(player, target, baseErrorYaw, baseErrorPitch);
         this.clickKinematics.setPreClickTension(imminentAttack);
 
+        // 6. Непрерывный AR(2)-тремор (не глушится на хитбоксе и в момент удара)
         double gripTension = this.clickKinematics.getCurrentGripTension();
         double fatigueFactor = this.cognitiveState.getFatigueLevel();
         this.tremorGenerator.step(gripTension, fatigueFactor, Math.hypot(baseErrorYaw, baseErrorPitch));
 
-        // 6. Моторика 3-го порядка с ограничением рывка (Minimum-Jerk)
+        // 7. Моторика 3-го порядка (Minimum-Jerk) с учётом положения прицела на хитбоксе и follow-through
         MotorStepOutput motorOut = this.motorController.step(
                 errorYaw,
                 errorPitch,
                 this.currentPitch,
+                onRealHitboxBeforeStep,
+                this.ticksSinceAttack,
                 this.engagementTicks,
                 drainActive,
                 this.deepSessionDrainMode,
@@ -464,6 +454,7 @@ public class KoprotRotation {
         double rawDeltaYaw = motorOut.deltaYaw + this.clickKinematics.consumeImpulseYaw();
         double rawDeltaPitch = (coast.suppressPitch ? 0.0 : motorOut.deltaPitch) + this.clickKinematics.consumeImpulsePitch();
 
+        // 8. Квантование под шаг чувствительности мыши (GCD)
         QuantizedMouseDelta quantized = this.sensorEmulator.quantize(rawDeltaYaw, rawDeltaPitch, false);
 
         this.currentYaw += (float) quantized.deltaYaw;
@@ -472,9 +463,37 @@ public class KoprotRotation {
         this.lastAppliedDeltaYaw = quantized.deltaYaw;
         this.lastAppliedDeltaPitch = quantized.deltaPitch;
 
+        // 9. Проверка пересечения луча с хитбоксом ПОСЛЕ применения углов и GCD
+        updateHitboxTrackingState(isCrosshairOnTarget(target, 6.0));
+
         recordTickToAuditor(this.attackPerformedThisTick);
         this.attackPerformedThisTick = false;
         updateAuditDrainState();
+    }
+
+    private void updateHitboxTrackingState(boolean onHitboxAfterStep) {
+        if (onHitboxAfterStep) {
+            if (this.ticksOnTarget == 0) {
+                double entrySpeed = Math.hypot(this.lastAppliedDeltaYaw, this.lastAppliedDeltaPitch);
+                if (entrySpeed > 7.5 && this.random.nextFloat() < 0.65F) {
+                    this.requiredConfirmTicks = 1 + this.random.nextInt(2);
+                } else {
+                    this.requiredConfirmTicks = 0;
+                }
+                this.pendingClickJitterTicks = -1;
+            }
+            this.ticksOnTarget++;
+            this.ticksSinceLeftTarget = 0;
+        } else {
+            if (this.ticksOnTarget > 0) {
+                this.ticksSinceLeftTarget = 1;
+            } else if (this.ticksSinceLeftTarget < 99) {
+                this.ticksSinceLeftTarget++;
+            }
+            this.ticksOnTarget = 0;
+            this.requiredConfirmTicks = 0;
+            this.pendingClickJitterTicks = -1;
+        }
     }
 
     private void updateAuditDrainState() {
@@ -490,6 +509,7 @@ public class KoprotRotation {
     public void notifyAttackPerformed() {
         this.ticksSinceAttack = 0;
         this.attackPerformedThisTick = true;
+        this.pendingClickJitterTicks = -1;
         this.totalHitsInEngagement++;
 
         this.clickKinematics.onMouseClickDown(this.motorController.getYawVelocity());
@@ -516,6 +536,7 @@ public class KoprotRotation {
     public void notifyAttackSwingMiss() {
         this.ticksSinceAttack = 0;
         this.attackPerformedThisTick = true;
+        this.pendingClickJitterTicks = -1;
         this.clickKinematics.onMouseClickDown(this.motorController.getYawVelocity() * 1.1);
         this.multipointSelector.onSwingMissed();
         this.fixationController.onSwingMissed();
@@ -524,17 +545,10 @@ public class KoprotRotation {
         this.selfAuditor.markAttackOnLastTick();
     }
 
-    /**
-     * Проверяет, прошёл ли человеческий порог зрительно-моторного подтверждения перед кликом.
-     */
     public boolean isReadyToClickOnTarget() {
         return this.ticksOnTarget > this.requiredConfirmTicks;
     }
 
-    /**
-     * Возвращает true, если противник только что (1-2 тика назад) выстрейфил из прицела,
-     * когда игрок уже начал нажимать ЛКМ — создаёт естественные промахи в бою.
-     */
     public boolean shouldSimulateStrafeMiss(Entity target, double reach) {
         if (this.ticksSinceLeftTarget >= 1 && this.ticksSinceLeftTarget <= 2) {
             return isCrosshairNearTarget(target, reach, 0.34);
@@ -546,13 +560,26 @@ public class KoprotRotation {
         if (this.cognitiveState.isInMicroAttentionLapse()) {
             return true;
         }
-        if (this.deepSessionDrainMode && this.random.nextFloat() < 0.42F) {
+
+        // Вариативная задержка клика 0..1 тик (в ~75% бьём сразу, в ~25% — через 1 тик)
+        if (this.pendingClickJitterTicks < 0) {
+            float jitterProb = 0.25F;
+            if (this.deepSessionDrainMode) {
+                jitterProb = 0.42F;
+            } else if (isBufferDrainActive()) {
+                jitterProb = 0.32F;
+            } else if (this.selfAuditor.getRollingSuspicionRisk() > 0.52) {
+                jitterProb = 0.30F;
+            }
+            this.pendingClickJitterTicks = this.random.nextFloat() < jitterProb ? 1 : 0;
+        }
+
+        if (this.pendingClickJitterTicks > 0) {
+            this.pendingClickJitterTicks--;
             return true;
         }
-        if (isBufferDrainActive() && this.random.nextFloat() < 0.30F) {
-            return true;
-        }
-        return this.selfAuditor.getRollingSuspicionRisk() > 0.52 && this.random.nextFloat() < 0.25F;
+
+        return false;
     }
 
     public boolean isCrosshairOnTarget(Entity target, double reach) {
@@ -565,10 +592,18 @@ public class KoprotRotation {
         Vec3 endPos = eyePos.add(lookDir.scale(reach));
 
         AABB targetBox = target.getBoundingBox();
-        if (targetBox.contains(eyePos)) {
+        double inset = this.config.hitboxSafeInsetBlocks;
+        AABB safeBox = (inset > 0.0
+                && targetBox.getXsize() > inset * 4.0
+                && targetBox.getYsize() > inset * 4.0
+                && targetBox.getZsize() > inset * 4.0)
+                ? targetBox.inflate(-inset)
+                : targetBox;
+
+        if (safeBox.contains(eyePos)) {
             return true;
         }
-        Optional<Vec3> hit = targetBox.clip(eyePos, endPos);
+        Optional<Vec3> hit = safeBox.clip(eyePos, endPos);
         return hit.isPresent();
     }
 
@@ -636,7 +671,7 @@ public class KoprotRotation {
             float targetYaw = this.disengageStartYaw + (float) yawDiff;
 
             double progress = 1.0 - ((double) (this.disengageTicksRemaining - 1) / this.disengageTotalTicks);
-            double smooth = progress * progress * (3.0 - 2.0 * progress); // Cubic Hermite (minimum jerk)
+            double smooth = progress * progress * (3.0 - 2.0 * progress);
 
             float desiredYaw = Mth.lerp((float) smooth, this.disengageStartYaw, targetYaw);
             float desiredPitch = Mth.lerp((float) smooth, this.disengageStartPitch, clientPitch);
@@ -727,7 +762,6 @@ public class KoprotRotation {
         }
 
         void onHitLanded() {
-            // После удара игрок в ~42% случаев делает короткую естественную паузу фиксации (2-4 тика)
             if (this.coastTicksRemaining == 0 && this.random.nextFloat() < 0.42F) {
                 this.coastTicksRemaining = 2 + this.random.nextInt(3);
                 this.strokeTicksElapsed = 0;
@@ -735,7 +769,6 @@ public class KoprotRotation {
         }
 
         void onSwingMissed() {
-            // При промахе игрок сразу прерывает паузу и корректирует прицел
             this.coastTicksRemaining = 0;
         }
 
@@ -755,8 +788,6 @@ public class KoprotRotation {
                     * (drainActive ? 1.20 : 1.0);
             double pitchExitDeadband = pitchEnterDeadband * 1.45;
 
-            // Гистерезис по вертикали (Pitch): пока цель в пределах комфортного угла по высоте,
-            // рука не гоняется за её прыжками по Y, оставляя deltaPitch == 0
             if (this.pitchLockedInDeadband) {
                 if (absPitch > pitchExitDeadband) {
                     this.pitchLockedInDeadband = false;
@@ -768,7 +799,6 @@ public class KoprotRotation {
             }
 
             if (this.coastTicksRemaining > 0) {
-                // Прерываем паузу, если цель сильно ушла с прицела
                 if (absYaw > yawReacquire * 1.65 || !this.pitchLockedInDeadband) {
                     this.coastTicksRemaining = 0;
                 } else {
@@ -779,7 +809,6 @@ public class KoprotRotation {
 
             this.strokeTicksElapsed++;
 
-            // Входим в фазу паузы (фиксации), когда прицел уже на корпусе и ошибка мала
             boolean withinComfortZone = onRealHitbox
                     && absYaw < yawReacquire * 0.58
                     && this.pitchLockedInDeadband;
@@ -787,7 +816,7 @@ public class KoprotRotation {
             if (withinComfortZone && this.strokeTicksElapsed >= 2) {
                 float enterChance = recentStrafeReversal ? 0.30F : 0.62F;
                 if (this.random.nextFloat() < enterChance) {
-                    this.coastTicksRemaining = 2 + this.random.nextInt(4); // 2..5 тиков чистого coasting
+                    this.coastTicksRemaining = 2 + this.random.nextInt(4);
                     this.strokeTicksElapsed = 0;
                     return new CoastDecision(true, this.pitchLockedInDeadband);
                 }
@@ -922,6 +951,7 @@ public class KoprotRotation {
         private int activeReactionDelayTicks = 3;
         private int ticksSinceStrafeReversal = 99;
         private Vec3 preReversalVelocity = Vec3.ZERO;
+        private double observedHorizontalSpeed = 0.0;
 
         VisuomotorPerceptionBuffer(Random random, BiomechanicalConfig config) {
             this.random = random;
@@ -935,6 +965,7 @@ public class KoprotRotation {
             this.activeReactionDelayTicks = this.config.gripProfile.minReactionTicks;
             this.ticksSinceStrafeReversal = 99;
             this.preReversalVelocity = Vec3.ZERO;
+            this.observedHorizontalSpeed = 0.0;
             Arrays.fill(this.posRing, null);
             Arrays.fill(this.velRing, null);
             Arrays.fill(this.playerEyeRing, null);
@@ -950,6 +981,7 @@ public class KoprotRotation {
                 this.count = 0;
                 this.ticksSinceStrafeReversal = 99;
                 this.preReversalVelocity = Vec3.ZERO;
+                this.observedHorizontalSpeed = 0.0;
                 this.activeReactionDelayTicks = sampleReactionTicks(cognitive);
             }
 
@@ -963,6 +995,9 @@ public class KoprotRotation {
                 Vec3 prevPos = this.posRing[prevIdx];
                 Vec3 prevVel = this.velRing[prevIdx];
                 instantVel = currentPos.subtract(prevPos);
+
+                double instSpeed = Math.hypot(instantVel.x, instantVel.z);
+                this.observedHorizontalSpeed += (instSpeed - this.observedHorizontalSpeed) * 0.35;
 
                 double prevHorizSq = prevVel.x * prevVel.x + prevVel.z * prevVel.z;
                 double currHorizSq = instantVel.x * instantVel.x + instantVel.z * instantVel.z;
@@ -1033,6 +1068,10 @@ public class KoprotRotation {
             return this.ticksSinceStrafeReversal <= 4;
         }
 
+        double getObservedHorizontalSpeed() {
+            return this.observedHorizontalSpeed;
+        }
+
         private int sampleReactionTicks(CognitiveFatigueAndArousal cognitive) {
             int minT = this.config.gripProfile.minReactionTicks;
             int maxT = this.config.gripProfile.maxReactionTicks;
@@ -1045,7 +1084,7 @@ public class KoprotRotation {
     }
 
     // =========================================================================
-    // 8. АНАТОМИЧЕСКИЙ МУЛЬТИПОИНТ КОРПУСА (С ФИЛЬТРАЦИЕЙ ВЕРТИКАЛЬНЫХ ПРЫЖКОВ)
+    // 8. АНАТОМИЧЕСКИЙ МУЛЬТИПОИНТ КОРПУСА С ДРЕЙФОМ ОТ СКОРОСТИ ЦЕЛИ
     // =========================================================================
 
     private static final class TorsoMultipointSelector {
@@ -1062,7 +1101,6 @@ public class KoprotRotation {
         };
 
         private final Random random;
-        private final BiomechanicalConfig config;
         private final SessionBioPersona persona;
         private final DampedAR2Process driftX;
         private final DampedAR2Process driftY;
@@ -1075,13 +1113,12 @@ public class KoprotRotation {
         private double smoothedBoxBaseY = Double.NaN;
         private int trackedTargetId = -1;
 
-        TorsoMultipointSelector(Random random, BiomechanicalConfig config, SessionBioPersona persona) {
+        TorsoMultipointSelector(Random random, SessionBioPersona persona) {
             this.random = random;
-            this.config = config;
             this.persona = persona;
-            this.driftX = new DampedAR2Process(random, 0.68, -0.22, 0.022);
-            this.driftY = new DampedAR2Process(random, 0.70, -0.24, 0.016);
-            this.driftZ = new DampedAR2Process(random, 0.68, -0.22, 0.022);
+            this.driftX = new DampedAR2Process(random, 0.68, -0.22, 0.024);
+            this.driftY = new DampedAR2Process(random, 0.70, -0.24, 0.018);
+            this.driftZ = new DampedAR2Process(random, 0.68, -0.22, 0.024);
         }
 
         void reset() {
@@ -1097,7 +1134,8 @@ public class KoprotRotation {
         }
 
         Vec3 computeAimPoint(LocalPlayer player, Entity target, AABB perceivedBox,
-                             double facingYawRad, float currentYaw, float currentPitch,
+                             double facingYawRad, double targetHorizSpeed,
+                             float currentYaw, float currentPitch,
                              boolean drainActive, CognitiveFatigueAndArousal cognitive) {
             Vec3 eyePos = player.getEyePosition();
 
@@ -1106,8 +1144,6 @@ public class KoprotRotation {
                 this.smoothedBoxBaseY = perceivedBox.minY;
                 this.holdTicksRemaining = 0;
             } else {
-                // Сильное сглаживание вертикальной координаты Y (low-pass filter),
-                // чтобы не дёргать pitch вслед за каждым прыжком противника
                 double yDiff = perceivedBox.minY - this.smoothedBoxBaseY;
                 double alphaY = Math.abs(yDiff) > 1.35 ? 0.28 : 0.07;
                 this.smoothedBoxBaseY += yDiff * alphaY;
@@ -1116,7 +1152,7 @@ public class KoprotRotation {
             double boxHeight = perceivedBox.maxY - perceivedBox.minY;
             Vec3 boxCenter = new Vec3(
                     (perceivedBox.minX + perceivedBox.maxX) * 0.5,
-                    this.smoothedBoxBaseY + boxHeight * 0.52,
+                    this.smoothedBoxBaseY + boxHeight * 0.54,
                     (perceivedBox.minZ + perceivedBox.maxZ) * 0.5
             );
 
@@ -1130,21 +1166,23 @@ public class KoprotRotation {
             }
 
             Vec3 desiredNorm = nodeToLocalNormalized(this.activeNodeIndex, facingYawRad, drainActive);
-            this.targetNorm = this.targetNorm.lerp(desiredNorm, 0.18);
-            this.currentNorm = this.currentNorm.lerp(this.targetNorm, 0.24);
+            this.targetNorm = this.targetNorm.lerp(desiredNorm, 0.20);
+            this.currentNorm = this.currentNorm.lerp(this.targetNorm, 0.28);
 
-            double scale = (1.0 + 0.35 * cognitive.getFatigueLevel()) * (drainActive ? 1.2 : 1.0);
+            // Масштаб дрейфа точки зависит от скорости цели и утомления, без привязки к таймеру удара
+            double speedBoost = 1.0 + Math.min(0.65, targetHorizSpeed * 1.45);
+            double scale = speedBoost * (1.0 + 0.35 * cognitive.getFatigueLevel()) * (drainActive ? 1.2 : 1.0);
             double dx = this.driftX.next(scale);
-            double dy = this.driftY.next(scale);
+            double dy = this.driftY.next(scale * 0.85);
             double dz = this.driftZ.next(scale);
 
             double halfX = (perceivedBox.maxX - perceivedBox.minX) * 0.5;
             double halfY = boxHeight * 0.5;
             double halfZ = (perceivedBox.maxZ - perceivedBox.minZ) * 0.5;
 
-            double nx = Mth.clamp(this.currentNorm.x + dx, -0.78, 0.78);
-            double ny = Mth.clamp(this.currentNorm.y + dy, -0.55, 0.75);
-            double nz = Mth.clamp(this.currentNorm.z + dz, -0.78, 0.78);
+            double nx = Mth.clamp(this.currentNorm.x + dx, -0.76, 0.76);
+            double ny = Mth.clamp(this.currentNorm.y + dy, -0.52, 0.74);
+            double nz = Mth.clamp(this.currentNorm.z + dz, -0.76, 0.76);
 
             return new Vec3(
                     boxCenter.x + nx * halfX,
@@ -1215,7 +1253,7 @@ public class KoprotRotation {
         private Vec3 nodeToLocalNormalized(int nodeIndex, double facingYawRad, boolean drainActive) {
             double[] node = TORSO_NODES[Mth.clamp(nodeIndex, 0, TORSO_NODES.length - 1)];
             double azimuth = node[0] + this.persona.preferredAzimuthBias * 0.45;
-            double elevation = Mth.clamp(node[1] + this.persona.preferredElevationBias * 0.50, -0.55, 0.75);
+            double elevation = Mth.clamp(node[1] + this.persona.preferredElevationBias * 0.50, -0.52, 0.74);
             double radial = node[2] * (drainActive ? 1.10 : 0.92);
 
             double worldAngle = facingYawRad + azimuth;
@@ -1226,7 +1264,7 @@ public class KoprotRotation {
     }
 
     // =========================================================================
-    // 9. МОТОРИКА 3-ГО ПОРЯДКА (MINIMUM-JERK, БЕЗ ПРОВАЛА ЖЁСТКОСТИ ПОСЛЕ УДАРА)
+    // 9. МОТОРИКА 3-ГО ПОРЯДКА (MINIMUM-JERK + СЛАБОДЕМПФИРОВАННЫЙ FOLLOW-THROUGH)
     // =========================================================================
 
     private static final class MotorStepOutput {
@@ -1285,13 +1323,14 @@ public class KoprotRotation {
         }
 
         MotorStepOutput step(double rawErrorYaw, double rawErrorPitch, float currentPitchDeg,
+                             boolean isOverHitbox, int ticksSinceAttack,
                              int engagementTicks, boolean drainActive, boolean deepDrain,
                              boolean inCorrectionPause, boolean suppressPitch,
                              double gripTension, CognitiveFatigueAndArousal cognitive,
                              BroadbandARTremorGenerator tremor) {
             double totalError = Math.hypot(rawErrorYaw, rawErrorPitch);
 
-            // Плавная несинусоидальная дуга кисти (параболическая огибающая u * (1 - u))
+            // Плавная параболическая дуга кисти (без синусоидальных гармоник)
             double effYaw = rawErrorYaw;
             double effPitch = rawErrorPitch;
             if (totalError > 2.0) {
@@ -1310,9 +1349,12 @@ public class KoprotRotation {
 
             double directionalGain = (rawErrorYaw < 0.0) ? this.persona.leftTurnGain : this.persona.rightTurnGain;
 
-            // ВАЖНО: никаких искусственных провалов на ticksSinceAttack == 1..4!
-            // Статистика до и после удара должна определяться только естественной кинематикой.
-            double targetGain = 1.0;
+            // Мягкая модуляция жёсткости: на хитбоксе доводка спокойнее, при промахе/довороте — быстрее;
+            // сразу после удара сохраняется инерция сопровождения (follow-through)
+            double targetGain = isOverHitbox ? 0.86 : 1.08;
+            if (ticksSinceAttack >= 0 && ticksSinceAttack <= 3) {
+                targetGain *= 0.88;
+            }
             if (engagementTicks <= 2) {
                 targetGain *= (0.52 + 0.24 * engagementTicks);
             }
@@ -1326,6 +1368,7 @@ public class KoprotRotation {
             }
             targetGain *= (1.0 - 0.15 * cognitive.getFatigueLevel());
             targetGain *= (1.0 + 0.06 * gripTension);
+            targetGain += (this.random.nextDouble() - 0.5) * 0.04;
 
             this.smoothedGain += (targetGain - this.smoothedGain) * 0.34;
 
@@ -1333,7 +1376,6 @@ public class KoprotRotation {
             double cosPitch = Math.max(0.45, Math.cos(pitchRad));
             double sphericalYawScale = 1.0 + 0.45 * ((1.0 / cosPitch) - 1.0);
 
-            // Двухкомпонентная жёсткость (крупный размах предплечьем + точная доводка кистью)
             double wristWeight = Mth.clamp(1.0 - (totalError / 26.0), 0.25, 0.90);
             double actuatorGainYaw = (wristWeight * this.config.gripProfile.wristGain * this.persona.wristGainBias
                     + (1.0 - wristWeight) * this.config.gripProfile.forearmGain * this.persona.forearmGainBias)
@@ -1346,11 +1388,12 @@ public class KoprotRotation {
             double omegaYaw = Mth.clamp(0.44 * actuatorGainYaw, 0.22, 0.64);
             double omegaPitch = Mth.clamp(0.36 * actuatorGainPitch, 0.18, 0.52);
 
-            // Критически демпфированный PD-закон с ограничением рывка (jerk-limited 3rd order)
-            double desiredAccYaw = (omegaYaw * omegaYaw * effYaw) - (1.92 * omegaYaw * this.velYaw);
+            // Слабодемпфированный (1.76 вместо 2.0) 3rd-order закон для естественного микро-перелёта
+            double dampingRatio = isOverHitbox ? 1.84 : 1.74;
+            double desiredAccYaw = (omegaYaw * omegaYaw * effYaw) - (dampingRatio * omegaYaw * this.velYaw);
             double desiredAccPitch = suppressPitch
                     ? (-1.85 * omegaPitch * this.velPitch)
-                    : ((omegaPitch * omegaPitch * effPitch) - (1.92 * omegaPitch * this.velPitch));
+                    : ((omegaPitch * omegaPitch * effPitch) - (dampingRatio * omegaPitch * this.velPitch));
 
             double jerkYaw = Mth.clamp(
                     desiredAccYaw - this.accYaw,
@@ -1366,7 +1409,6 @@ public class KoprotRotation {
             this.accYaw += jerkYaw;
             this.accPitch += jerkPitch;
 
-            // Сигнально-зависимый шум (моторный шум растёт пропорционально усилию, без синусов)
             double noiseYaw = this.random.nextGaussian() * (this.config.signalNoiseCoefficient * Math.abs(this.accYaw) + 0.012);
             double noisePitch = suppressPitch
                     ? 0.0
@@ -1378,7 +1420,6 @@ public class KoprotRotation {
             double outYaw = this.velYaw + tremor.getYawTremor();
             double outPitch = suppressPitch ? 0.0 : (this.velPitch + tremor.getPitchTremor());
 
-            // Естественное анатомическое сцепление кисти (слабый наклон по pitch при горизонтальном махе)
             if (!suppressPitch && Math.abs(outYaw) > 2.2) {
                 outPitch += -outYaw * this.persona.dominantHandSign * this.config.gripProfile.wristCrossCoupling * 0.35;
             }
@@ -1395,7 +1436,7 @@ public class KoprotRotation {
     }
 
     // =========================================================================
-    // 10. ШИРОКОПОЛОСНЫЙ AR(2)-ТРЕМОР (БЕЗ СИНУСОИД И БЕЗ СПЕКТРАЛЬНЫХ ПИКОВ)
+    // 10. ШИРОКОПОЛОСНЫЙ AR(2)-ТРЕМОР (НЕПРЕРЫВНЫЙ НА ХИТБОКСЕ И В ТИК УДАРА)
     // =========================================================================
 
     private static final class BroadbandARTremorGenerator {
@@ -1430,9 +1471,9 @@ public class KoprotRotation {
 
         void step(double gripTension, double fatigueLevel, double angularErrorDeg) {
             double proximityScale = (angularErrorDeg < 2.5)
-                    ? (0.35 + 0.26 * (angularErrorDeg / 2.5))
+                    ? (0.55 + 0.18 * (angularErrorDeg / 2.5))
                     : 1.0;
-            double scale = (0.72 + 0.45 * gripTension + 0.35 * fatigueLevel) * proximityScale;
+            double scale = (0.76 + 0.42 * gripTension + 0.35 * fatigueLevel) * proximityScale;
             this.currentYaw = this.arYaw.next(scale);
             this.currentPitch = this.arPitch.next(scale);
         }
@@ -1588,7 +1629,6 @@ public class KoprotRotation {
         }
 
         void onSuccessfulHit() {
-            // Резерв под адаптацию
         }
 
         double getFatigueLevel() {
@@ -1601,7 +1641,7 @@ public class KoprotRotation {
     }
 
     // =========================================================================
-    // 13. ЭМУЛЯТОР СЕНСОРА МЫШИ (БЕЗ ПИЛООБРАЗНЫХ ±1 GCD ОСЦИЛЛЯЦИЙ)
+    // 13. ЭМУЛЯТОР СЕНСОРА МЫШИ (КВАНТОВАНИЕ GCD БЕЗ ПИЛЫ +-1 GCD)
     // =========================================================================
 
     private static final class QuantizedMouseDelta {
@@ -1638,8 +1678,6 @@ public class KoprotRotation {
         QuantizedMouseDelta quantize(double rawDeltaYaw, double rawDeltaPitch, boolean isClickImpulse) {
             double gcd = computeMinecraftGcdStep();
 
-            // Если входной сигнал меньше 0.38 шага сенсора и это не импульс клика —
-            // оптический сенсор гасит микродвижение без накопления пилы ±1 GCD
             if (!isClickImpulse && Math.abs(rawDeltaYaw) < gcd * 0.38) {
                 this.remainderYaw *= 0.45;
                 rawDeltaYaw = 0.0;
@@ -1770,11 +1808,9 @@ public class KoprotRotation {
                 }
             }
 
-            // Если 100% тиков в окне имеют ненулевую дельту (отсутствуют паузы фиксации)
             if (nonZeroYawTicks >= 31) {
                 risk += 0.30;
             }
-            // Частые знакопеременные микро-осцилляции (пила ±GCD)
             if (highFreqOscillations >= 7) {
                 risk += 0.34;
             }
