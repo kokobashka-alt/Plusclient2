@@ -73,7 +73,7 @@ public class KillAura extends Module {
    private final BooleanSetting koprotMissSwings = new BooleanSetting("Имитация промахов", true)
       .visibleWhen(this::isKoprotRotation)
       .build();
-   private final FloatSetting hitDistance = new FloatSetting("Дистанция удара", 4.5, 1.0, 7.0, 0.1F).build();
+   private final FloatSetting hitDistance = new FloatSetting("Дистанция удара", 3.0, 1.0, 7.0, 0.1F).build();
    private final FloatSetting rotationDistance = new FloatSetting("Дистанция ротации", 2.0, 0.0, 6.0, 0.1F).build();
    private final FloatSetting aimBackAfterHitMs = new FloatSetting("Отвод после удара (мс)", 100.0F, 0.0F, 400.0F, 10.0F)
       .visibleWhen(() -> ((String)this.rotation.getValue()).equals("Snap2"))
@@ -95,15 +95,15 @@ public class KillAura extends Module {
    private final BooleanSetting humanClicks = new BooleanSetting("Человечные клики", false).build();
    private final BooleanSetting clientLook = new BooleanSetting("ClientLook", false).visibleWhen(() -> !((String)this.rotation.getValue()).equals("Assist") && !((String)this.rotation.getValue()).equals("Legit")).build();
    private final BooleanSetting aimBackDelay = new BooleanSetting("Задержка отводки", false).build();
-   private final BooleanSetting rayTrace = new BooleanSetting("RayTrace", false).build();
+   private final BooleanSetting rayTrace = new BooleanSetting("RayTrace", true).build();
    private final BooleanSetting breakShield = new BooleanSetting("Ломать щит", true).build();
    private final BooleanSetting autoChorus = new BooleanSetting("Авто Хорус", false).build();
    private final BooleanSetting dontHitThroughEntities = new BooleanSetting("Не бить сквозь сущностей", false).build();
-   private final BooleanSetting hitThroughBlocks = new BooleanSetting("Бить сквозь блоки", true).build();
+   private final BooleanSetting hitThroughBlocks = new BooleanSetting("Бить сквозь блоки", false).build();
    private final BooleanSetting dontHitWhileEating = new BooleanSetting("Не бить когда ешь", false).build();
    private final BooleanSetting onlyCrits = new BooleanSetting("Только криты", true).build();
    private final BooleanSetting smartCrits = new BooleanSetting("Умные криты", true).visibleWhen(this.onlyCrits::getValue).build();
-   private final ModeSetting sprintReset = new ModeSetting("Сброс спринта", "Нету", "Легитный", "Пакетный", "W-тап", "Нету").build();
+   private final ModeSetting sprintReset = new ModeSetting("Сброс спринта", "Легитный", "Легитный", "Пакетный", "W-тап", "Нету").build();
    private final BooleanSetting visual360 = new BooleanSetting("Визуальный 360", false).build();
    private final ShieldBreaker shieldBreaker = new ShieldBreaker();
    private final C9j c9j = new C9j();
@@ -181,17 +181,38 @@ public class KillAura extends Module {
       }
    }
 
+   private void syncKoprotBaseFromServer() {
+      if (Onetap.ROTATION_MODES != null && Onetap.ROTATION_MODES.isFlag()) {
+         Rotations serverRot = Onetap.ROTATION_MODES.toRotations();
+         if (serverRot != null) {
+            this.koprotRotation.syncBaseAngles(serverRot.getYaw(), serverRot.getPitch());
+         }
+      }
+   }
+
    /**
-    * Применяет уже квантованные по GCD углы koprot в ShardbetaRotationStorage (для коррекции движения)
-    * и в Onetap.ROTATION_MODES (для silent-пакетов на сервер или ClientLook-камеры).
+    * Передаёт уже квантованные по GCD углы koprot в Onetap.ROTATION_MODES
+    * без двойного MoveFix через ShardbetaRotationStorage и с синхронизацией
+    * фактических серверных углов обратно в KoprotRotation.
     */
    private void applyKoprotAngles(float yaw, float pitch) {
-      ShardbetaRotationStorage.begin(yaw, pitch);
+      ShardbetaRotationStorage.clear();
       Onetap.ROTATION_MODES.rotateWithSensitivity(
          new Rotations(yaw, pitch),
          this.shouldUseClientLook(),
          10
       );
+      this.syncKoprotBaseFromServer();
+   }
+
+   private Rotations getEffectiveKoprotServerRotation() {
+      if (Onetap.ROTATION_MODES != null && Onetap.ROTATION_MODES.isFlag()) {
+         Rotations serverRot = Onetap.ROTATION_MODES.toRotations();
+         if (serverRot != null) {
+            return serverRot;
+         }
+      }
+      return new Rotations(this.koprotRotation.getYaw(), this.koprotRotation.getPitch());
    }
 
    private void releaseKoprotRotation(boolean instantReturn) {
@@ -267,6 +288,7 @@ public class KillAura extends Module {
             String effectiveNoTargetMode = flag13 && this.getElytraResolver() != null ? "Vanilla" : text;
             if (this.isKoprotMode(effectiveNoTargetMode) && this.koprotRotation.isEngagedOrDisengaging()) {
                this.syncKoprotProfile();
+               this.syncKoprotBaseFromServer();
                this.koprotRotation.update(null);
                if (this.koprotRotation.isDisengaging()) {
                   this.applyKoprotAngles(this.koprotRotation.getYaw(), this.koprotRotation.getPitch());
@@ -357,6 +379,7 @@ public class KillAura extends Module {
                if (this.isKoprotMode(text2)) {
                   koprotActive = true;
                   this.syncKoprotProfile();
+                  this.syncKoprotBaseFromServer();
                   this.shardbetaRotation.reset();
                   this.koprotRotation.update(this.livingEntity2);
                   this.applyKoprotAngles(this.koprotRotation.getYaw(), this.koprotRotation.getPitch());
@@ -443,7 +466,10 @@ public class KillAura extends Module {
                            }
 
                            if (koprotActive) {
-                              boolean crosshairOnTarget = this.koprotRotation.isCrosshairOnTarget(this.livingEntity2, floatValue4);
+                              Rotations serverRot = this.getEffectiveKoprotServerRotation();
+                              boolean serverRayOnTarget = AimUtil.isLookingAt(serverRot, floatValue4, aABB2);
+                              boolean crosshairOnTarget = serverRayOnTarget
+                                 && this.koprotRotation.isCrosshairOnTarget(this.livingEntity2, floatValue4);
                               if (!crosshairOnTarget) {
                                  boolean strafeMissOpportunity = this.koprotRotation.shouldSimulateStrafeMiss(this.livingEntity2, floatValue4)
                                     || (this.koprotRotation.isBufferDrainActive()
@@ -570,10 +596,6 @@ public class KillAura extends Module {
 
    private void m_6(boolean flag13, boolean flag14, boolean flag15, boolean flag16, float floatValue, AABB aABB, float floatValue2) {
       boolean koprotActive = this.isKoprotRotation() && !(flag13 && this.getElytraResolver() != null);
-      if (koprotActive && !this.koprotRotation.isCrosshairOnTarget(this.livingEntity2, floatValue2)) {
-         return;
-      }
-
       AABB aABB2 = flag14 ? this.livingEntity2.getBoundingBox() : aABB;
       if (flag15) {
          Rotations rotations2 = Onetap.ROTATION_MODES.toRotations();
@@ -588,8 +610,12 @@ public class KillAura extends Module {
       }
 
       Rotations activeLookRot = koprotActive
-         ? new Rotations(this.koprotRotation.getYaw(), this.koprotRotation.getPitch())
+         ? this.getEffectiveKoprotServerRotation()
          : Onetap.ROTATION_MODES.toRotations();
+
+      if (koprotActive && (!AimUtil.isLookingAt(activeLookRot, floatValue2, aABB2) || !this.koprotRotation.isCrosshairOnTarget(this.livingEntity2, floatValue2))) {
+         return;
+      }
 
       if (koprotActive || (!(Boolean)this.rayTrace.getValue() && !this.isLegitRotation()) || AimUtil.isLookingAt(activeLookRot, floatValue2, aABB2)) {
          if (!(Boolean)this.dontHitThroughEntities.getValue() || !AimUtil.m_5(activeLookRot, floatValue2, aABB2, this.livingEntity2)) {
@@ -604,7 +630,9 @@ public class KillAura extends Module {
                         String sprintMode = (String)this.sprintReset.getValue();
                         boolean flag17 = MinecraftAccess.MINECRAFT.player.isSprinting();
                         boolean flag18 = C6_f.m_4_boolean() && ((Boolean)this.onlyCrits.getValue() || !sprintMode.equals("Нету"));
-                        boolean flag19 = flag17 && (flag18 || sprintMode.equals("Пакетный")) && MinecraftAccess.MINECRAFT.getConnection() != null;
+                        // При активном koprot избегаем пакетного спама STOP+START в одном тике удара
+                        boolean allowPacketSprintCycle = !koprotActive && sprintMode.equals("Пакетный");
+                        boolean flag19 = flag17 && (flag18 || allowPacketSprintCycle) && MinecraftAccess.MINECRAFT.getConnection() != null;
                         if (flag19) {
                            if (flag18) {
                               MinecraftAccess.MINECRAFT.player.setSprinting(false);
@@ -927,7 +955,7 @@ public class KillAura extends Module {
 
       String currentMode = (String)this.rotation.getValue();
       boolean useStorageMoveFix = ShardbetaRotationStorage.active()
-         && (RotationModes.isShardMode(currentMode) || this.isKoprotMode(currentMode));
+         && RotationModes.isShardMode(currentMode);
 
       if (useStorageMoveFix) {
          flag11 = false;
