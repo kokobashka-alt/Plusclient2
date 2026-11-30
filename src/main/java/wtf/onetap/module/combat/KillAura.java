@@ -185,7 +185,7 @@ public class KillAura extends Module {
       if (Onetap.ROTATION_MODES != null && Onetap.ROTATION_MODES.isFlag()) {
          Rotations serverRot = Onetap.ROTATION_MODES.toRotations();
          if (serverRot != null) {
-            this.koprotRotation.syncBaseAngles(serverRot.getYaw(), serverRot.getPitch());
+            this.koprotRotation.syncBaseAngles(serverRot.getFloatValue(), serverRot.getFloatValue2());
          }
       }
    }
@@ -381,7 +381,15 @@ public class KillAura extends Module {
                   this.syncKoprotProfile();
                   this.syncKoprotBaseFromServer();
                   this.shardbetaRotation.reset();
-                  this.koprotRotation.update(this.livingEntity2);
+                  if (flag18 && (flag20 || this.m_73_boolean())) {
+                     int cooldownTicksLeft = C6_f.m_4_boolean() ? 0 : Math.max(0, value12 - this.value);
+                     int strengthTicksLeft = Math.max(0, Math.round((0.92F - floatValue5) * value12));
+                     int ticksUntilSwing = Math.max(cooldownTicksLeft, strengthTicksLeft);
+                     if (ticksUntilSwing <= 4) {
+                        this.koprotRotation.notifyPreAttackWindow(ticksUntilSwing);
+                     }
+                  }
+                  this.koprotRotation.update(this.livingEntity2, (double)floatValue4, this.koprotConfig);
                   this.applyKoprotAngles(this.koprotRotation.getYaw(), this.koprotRotation.getPitch());
                } else if (RotationModes.isShardMode(text2)) {
                   this.koprotRotation.reset();
