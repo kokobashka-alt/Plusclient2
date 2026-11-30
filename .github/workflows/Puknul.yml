@@ -1,60 +1,30 @@
 
-name: Upload Holyworld Rotation
+name: Create AspectDLC Folders
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "holyworld.7z"
-      - ".github/workflows/unpack-holyworld.yml"
 
 permissions:
   contents: write
 
 jobs:
-  unpack-and-upload:
+  create-folders:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install 7-Zip
+      - name: Create folder structure
         run: |
-          sudo apt-get update
-          sudo apt-get install -y p7zip-full
+          mkdir -p src/main/resources/assets/aspectdlc/textures/item
+          touch src/main/resources/assets/aspectdlc/textures/item/.gitkeep
 
-      - name: Extract archive
-        run: |
-          mkdir -p extracted
-          7z x holyworld.7z -oextracted -y
-
-          if [ ! -d "extracted/holyworld" ]; then
-            echo "Folder holyworld not found inside archive"
-            exit 1
-          fi
-
-      - name: Copy Holyworld folder
-        run: |
-          mkdir -p src/main/java/wtf/onetap/combat/rotation
-
-          rm -rf src/main/java/wtf/onetap/combat/rotation/holyworld
-
-          cp -a extracted/holyworld \
-            src/main/java/wtf/onetap/combat/rotation/
-
-      - name: Commit and push
+      - name: Commit folders
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add src/main/java/wtf/onetap/combat/rotation/holyworld
-
-          if git diff --cached --quiet; then
-            echo "No changes to upload"
-            exit 0
-          fi
-
-          git commit -m "Add Holyworld rotation sources"
+          git add src/main/resources/assets/aspectdlc/textures/item/.gitkeep
+          git commit -m "Create aspectdlc texture folders" || echo "Folders already exist"
           git push
           
