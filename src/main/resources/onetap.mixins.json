@@ -103,7 +103,9 @@
 		"input.KeyMappingClickMixin",
 		"input.MovementInputMixin",
 		"input.MouseInputMixin",
-		"input.MouseScrollMixin"
+		"input.MouseScrollMixin",
+		"render.ItemModelResolverMixin",
+		
 	],
 	"injectors": {
 		"defaultRequire": 1
