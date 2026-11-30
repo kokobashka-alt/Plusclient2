@@ -1,5 +1,5 @@
 
-name: Create AspectDLC Folders
+name: Create AspectDLC Models
 
 on:
   workflow_dispatch:
@@ -8,23 +8,23 @@ permissions:
   contents: write
 
 jobs:
-  create-folders:
+  create-folder:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Create folder structure
+      - name: Create item folder
         run: |
-          mkdir -p src/main/resources/assets/aspectdlc/textures/item
-          touch src/main/resources/assets/aspectdlc/textures/item/.gitkeep
+          mkdir -p src/main/resources/assets/aspectdlc/models/item
+          touch src/main/resources/assets/aspectdlc/models/item/.gitkeep
 
-      - name: Commit folders
+      - name: Commit folder
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add src/main/resources/assets/aspectdlc/textures/item/.gitkeep
-          git commit -m "Create aspectdlc texture folders" || echo "Folders already exist"
+          git add src/main/resources/assets/aspectdlc/models/item/.gitkeep
+          git commit -m "Create aspectdlc models/item folder" || echo "Folder already exists"
           git push
           
