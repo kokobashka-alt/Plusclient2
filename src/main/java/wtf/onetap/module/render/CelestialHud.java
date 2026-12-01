@@ -1058,10 +1058,45 @@ public class CelestialHud extends Module {
         return -1;
     }
 
+    private static boolean hideGuiChecked = false;
+    private static Field hideGuiField;
+    private static Method hideGuiMethod;
+
+    private static boolean isGuiHidden(Minecraft mc) {
+        if (mc.options == null) return false;
+        if (!hideGuiChecked) {
+            hideGuiChecked = true;
+            Class<?> cls = mc.options.getClass();
+            for (String name : new String[]{"hideGui", "isHideGui"}) {
+                try {
+                    Method m = cls.getMethod(name);
+                    if (m.getReturnType() == boolean.class) {
+                        hideGuiMethod = m;
+                        break;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (hideGuiMethod == null) {
+                for (Field f : cls.getDeclaredFields()) {
+                    if (f.getType() == boolean.class && f.getName().toLowerCase(Locale.ROOT).contains("hidegui")) {
+                        f.setAccessible(true);
+                        hideGuiField = f;
+                        break;
+                    }
+                }
+            }
+        }
+        try {
+            if (hideGuiMethod != null) return (boolean) hideGuiMethod.invoke(mc.options);
+            if (hideGuiField != null) return hideGuiField.getBoolean(mc.options);
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
     @EventTarget
     private void onRender2D(Render2DEvent event) {
         Minecraft mc = MinecraftAccess.MINECRAFT;
-        if (!this.isEnabled() || mc.player == null || mc.level == null || mc.options.hideGui) {
+        if (!this.isEnabled() || mc.player == null || mc.level == null || isGuiHidden(mc)) {
             return;
         }
 
@@ -1076,7 +1111,7 @@ public class CelestialHud extends Module {
         this.curScale = 1.0F;
         this.curDy = 0.0F;
 
-        boolean chat = mc.screen instanceof ChatScreen;
+        boolean chat = mc.gui != null && mc.gui.screen() instanceof ChatScreen;
         if (chat) {
             this.updateCursor();
         }
