@@ -1,21 +1,30 @@
 package wtf.onetap.module;
 
 import com.mojang.blaze3d.textures.GpuTextureView;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
-import net.minecraft.client.gui.screens.ChatScreen;
 import net.minecraft.client.renderer.item.TrackingItemStackRenderState;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemDisplayContext;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.util.Mth;
+import net.minecraft.world.item.MaceItem;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import wtf.onetap.Onetap;
 import wtf.onetap.animation.Animation;
 import wtf.onetap.animation.Easing;
+import wtf.onetap.combat.AimUtil;
+import wtf.onetap.combat.CombatTargetHolder;
 import wtf.onetap.event.Render2DEvent;
+import wtf.onetap.module.combat.AimAssist;
 import wtf.onetap.module.combat.KillAura;
 import wtf.onetap.module.misc.ScoreboardHealth;
 import wtf.onetap.module.render.NameProtect;
@@ -26,13 +35,11 @@ import wtf.onetap.render.PlayerFaceTexture;
 import wtf.onetap.render.Render2D;
 import wtf.onetap.setting.BooleanSetting;
 import wtf.onetap.setting.ColorSetting;
+import wtf.onetap.setting.FloatSetting;
 
 /**
- * Nursultan classic target HUD. Shows the KillAura target, or the entity under the crosshair, or the local player while
- * the chat is open. The panel has the head, name, HP and absorption text, a health bar with a lagging "ghost" section,
- * an absorption bar, particles that burst when the target loses health, and the target's armour above the panel.
- *
- * Font note: SF Medium from the source is replaced by Inter Medium.
+ * Nursultan classic target HUD. Shows the KillAura target, TriggerBot / AimAssist target,
+ * the entity under the crosshair, or the local player while the chat is open.
  */
 final class NursultanTargetPanel extends NursultanElement {
    private static final float WIDTH = 100.0F;
@@ -40,7 +47,17 @@ final class NursultanTargetPanel extends NursultanElement {
    private static final int WHITE = ColorUtil.rgba(255, 255, 255, 255);
    private static final int GOLD = ColorUtil.rgba(255, 215, 0, 255);
    private static final int PANEL = ColorUtil.rgba(14, 10, 6, 255);
-   private static final int HURT_RED = ColorUtil.rgba(222, 25, 25, 255);
+
+   private static boolean reflectionInitialized = false;
+   private static Field aimAssistTriggerBotField;
+   private static Field aimAssistTargetField;
+   private static Field aimAssistReachField;
+   private static Field aimAssistMaceField;
+   private static Field aimAssistMaceDistField;
+   private static Method combatHolderAimAssistGetter;
+   private static Method combatHolderTriggerBotGetter;
+   private static Module cachedStandaloneTriggerBot;
+   private static boolean standaloneTriggerBotSearched = false;
 
    private final BooleanSetting themeBar;
 
@@ -62,7 +79,6 @@ final class NursultanTargetPanel extends NursultanElement {
    @Override
    void draw(Render2DEvent event, float x, float y, float scale) {
       LivingEntity target = this.findTarget();
-      boolean chat = chatOpen(MINECRAFT);
       if (target != null) {
          this.lastTarget = target;
          this.fade.update(1.0F);
@@ -173,17 +189,13 @@ final class NursultanTargetPanel extends NursultanElement {
       this.lastHealthPercent = percent;
 
       int fullLeft;
-      int fullRight;
       int ghostLeft;
-      int ghostRight;
       int background;
       if (this.themeBar.getValue()) {
          int c1 = accentColor();
          int c2 = accentColorTwo();
-         fullRight = withAlpha(c1, alpha);
          fullLeft = withAlpha(c2, alpha);
          ghostLeft = withAlpha(c1, (int) (110 * anim));
-         ghostRight = withAlpha(c2, (int) (110 * anim));
          background = ColorUtil.rgba(20, 20, 20, (int) (120 * anim));
       } else {
          int base = healthColor(percent);
@@ -191,9 +203,7 @@ final class NursultanTargetPanel extends NursultanElement {
          int g = (base >> 8) & 255;
          int b = base & 255;
          fullLeft = ColorUtil.rgba(clamp255((int) (r * 0.35F)), clamp255((int) (g * 0.35F)), clamp255((int) (b * 0.35F)), alpha);
-         fullRight = ColorUtil.rgba(r, g, b, alpha);
          ghostLeft = ColorUtil.rgba(r, g, b, (int) (110 * anim));
-         ghostRight = ColorUtil.rgba(clamp255((int) (r * 0.35F)), clamp255((int) (g * 0.35F)), clamp255((int) (b * 0.35F)), (int) (110 * anim));
          background = ColorUtil.rgba(clamp255((int) (r * 0.45F)), clamp255((int) (g * 0.45F)), clamp255((int) (b * 0.45F)), (int) (120 * anim));
       }
 
@@ -260,11 +270,22 @@ final class NursultanTargetPanel extends NursultanElement {
       }
    }
 
-   /** The KillAura target if it is alive, otherwise the entity under the crosshair, otherwise the player while chatting. */
+   /**
+    * Выбирает цель для отображения:
+    * 1. Активная цель KillAura
+    * 2. Цель включённого TriggerBot (внутри AimAssist или отдельного модуля TriggerBot)
+    * 3. Сущность под стандартным прицелом
+    * 4. Локальный игрок при открытом чате
+    */
    private LivingEntity findTarget() {
       KillAura killAura = Onetap.MODULE_MANAGER.get(KillAura.class);
       if (killAura != null && killAura.isEnabled() && killAura.getLivingEntity2() != null && killAura.getLivingEntity2().isAlive()) {
          return killAura.getLivingEntity2();
+      }
+
+      LivingEntity triggerBotTarget = this.findTriggerBotTarget();
+      if (triggerBotTarget != null && triggerBotTarget.isAlive()) {
+         return triggerBotTarget;
       }
 
       if (MINECRAFT.crosshairPickEntity instanceof LivingEntity living && living.isAlive()) {
@@ -272,6 +293,259 @@ final class NursultanTargetPanel extends NursultanElement {
       }
 
       return chatOpen(MINECRAFT) ? MINECRAFT.player : null;
+   }
+
+   private LivingEntity findTriggerBotTarget() {
+      if (MINECRAFT.player == null || MINECRAFT.level == null) {
+         return null;
+      }
+
+      initReflectionOnce();
+
+      // 1. TriggerBot внутри модуля AimAssist
+      AimAssist aimAssist = Onetap.MODULE_MANAGER.get(AimAssist.class);
+      if (aimAssist != null && aimAssist.isEnabled() && isAimAssistTriggerBotEnabled(aimAssist)) {
+         LivingEntity locked = getAimAssistActiveTarget(aimAssist);
+         if (isValidDisplayEntity(locked)) {
+            return locked;
+         }
+
+         double reach = getAimAssistReach(aimAssist);
+         LivingEntity lookedAt = findEntityUnderCrosshair(reach);
+         if (isValidDisplayEntity(lookedAt)) {
+            return lookedAt;
+         }
+      }
+
+      // 2. Отдельный модуль TriggerBot (если зарегистрирован в MODULE_MANAGER)
+      Module standaloneTb = getStandaloneTriggerBotModule();
+      if (standaloneTb != null && standaloneTb.isEnabled()) {
+         LivingEntity holderTarget = invokeHolderGetter(combatHolderTriggerBotGetter);
+         if (isValidDisplayEntity(holderTarget)) {
+            return holderTarget;
+         }
+
+         LivingEntity moduleTarget = extractEntityField(standaloneTb);
+         if (isValidDisplayEntity(moduleTarget)) {
+            return moduleTarget;
+         }
+
+         double reach = extractReachField(standaloneTb, 4.5);
+         LivingEntity lookedAt = findEntityUnderCrosshair(reach);
+         if (isValidDisplayEntity(lookedAt)) {
+            return lookedAt;
+         }
+      }
+
+      return null;
+   }
+
+   private static boolean isValidDisplayEntity(LivingEntity entity) {
+      return entity != null
+            && entity.isAlive()
+            && !entity.isRemoved()
+            && MINECRAFT.player != null
+            && entity.getId() != MINECRAFT.player.getId();
+   }
+
+   private static LivingEntity findEntityUnderCrosshair(double maxReach) {
+      if (MINECRAFT.player == null || MINECRAFT.level == null || maxReach <= 0.0) {
+         return null;
+      }
+
+      Vec3 eye = MINECRAFT.player.getEyePosition();
+      AABB box = MINECRAFT.player.getBoundingBox().inflate(maxReach + 1.5);
+      LivingEntity closest = null;
+      double bestDistSq = maxReach * maxReach + 1.0;
+
+      for (Entity entity : MINECRAFT.level.getEntities(MINECRAFT.player, box, e -> e.isPickable() && !e.isSpectator())) {
+         if (!(entity instanceof LivingEntity living) || !living.isAlive()) {
+            continue;
+         }
+         if (!AimUtil.isLookingAtEntity(living, null, maxReach)) {
+            continue;
+         }
+         double distSq = living.getBoundingBox().distanceToSqr(eye);
+         if (distSq < bestDistSq) {
+            bestDistSq = distSq;
+            closest = living;
+         }
+      }
+
+      return closest;
+   }
+
+   private static void initReflectionOnce() {
+      if (reflectionInitialized) {
+         return;
+      }
+      reflectionInitialized = true;
+
+      try {
+         aimAssistTriggerBotField = AimAssist.class.getDeclaredField("triggerBot");
+         aimAssistTriggerBotField.setAccessible(true);
+      } catch (Throwable ignored) {
+      }
+
+      try {
+         aimAssistTargetField = AimAssist.class.getDeclaredField("target");
+         aimAssistTargetField.setAccessible(true);
+      } catch (Throwable ignored) {
+      }
+
+      try {
+         aimAssistReachField = AimAssist.class.getDeclaredField("reach");
+         aimAssistReachField.setAccessible(true);
+      } catch (Throwable ignored) {
+      }
+
+      try {
+         aimAssistMaceField = AimAssist.class.getDeclaredField("mace");
+         aimAssistMaceField.setAccessible(true);
+      } catch (Throwable ignored) {
+      }
+
+      try {
+         aimAssistMaceDistField = AimAssist.class.getDeclaredField("maceDistance");
+         aimAssistMaceDistField.setAccessible(true);
+      } catch (Throwable ignored) {
+      }
+
+      for (Method m : CombatTargetHolder.class.getDeclaredMethods()) {
+         if (m.getParameterCount() == 0 && LivingEntity.class.isAssignableFrom(m.getReturnType())) {
+            String name = m.getName().toLowerCase(Locale.ROOT);
+            m.setAccessible(true);
+            if (name.contains("aimassist")) {
+               combatHolderAimAssistGetter = m;
+            } else if (name.contains("trigger")) {
+               combatHolderTriggerBotGetter = m;
+            }
+         }
+      }
+   }
+
+   private static boolean isAimAssistTriggerBotEnabled(AimAssist aimAssist) {
+      if (aimAssistTriggerBotField == null) {
+         return false;
+      }
+      try {
+         Object val = aimAssistTriggerBotField.get(aimAssist);
+         if (val instanceof BooleanSetting setting) {
+            return Boolean.TRUE.equals(setting.getValue());
+         }
+      } catch (Throwable ignored) {
+      }
+      return false;
+   }
+
+   private static LivingEntity getAimAssistActiveTarget(AimAssist aimAssist) {
+      LivingEntity fromHolder = invokeHolderGetter(combatHolderAimAssistGetter);
+      if (fromHolder != null) {
+         return fromHolder;
+      }
+      if (aimAssistTargetField != null) {
+         try {
+            Object val = aimAssistTargetField.get(aimAssist);
+            if (val instanceof LivingEntity living) {
+               return living;
+            }
+         } catch (Throwable ignored) {
+         }
+      }
+      return null;
+   }
+
+   private static double getAimAssistReach(AimAssist aimAssist) {
+      double baseReach = 4.5;
+      try {
+         if (aimAssistReachField != null && aimAssistReachField.get(aimAssist) instanceof FloatSetting fs) {
+            baseReach = fs.getFloat();
+         }
+         if (aimAssistMaceField != null
+               && aimAssistMaceField.get(aimAssist) instanceof BooleanSetting maceEnabled
+               && Boolean.TRUE.equals(maceEnabled.getValue())
+               && MINECRAFT.player != null
+               && MINECRAFT.player.getMainHandItem().getItem() instanceof MaceItem
+               && aimAssistMaceDistField != null
+               && aimAssistMaceDistField.get(aimAssist) instanceof FloatSetting maceFs) {
+            return maceFs.getFloat();
+         }
+      } catch (Throwable ignored) {
+      }
+      return baseReach;
+   }
+
+   private static LivingEntity invokeHolderGetter(Method method) {
+      if (method == null) {
+         return null;
+      }
+      try {
+         Object res = method.invoke(null);
+         return res instanceof LivingEntity living ? living : null;
+      } catch (Throwable ignored) {
+         return null;
+      }
+   }
+
+   private static Module getStandaloneTriggerBotModule() {
+      if (standaloneTriggerBotSearched) {
+         return cachedStandaloneTriggerBot;
+      }
+      standaloneTriggerBotSearched = true;
+      try {
+         for (Field f : Onetap.MODULE_MANAGER.getClass().getDeclaredFields()) {
+            f.setAccessible(true);
+            Object val = f.get(Onetap.MODULE_MANAGER);
+            if (val instanceof Collection<?> col) {
+               for (Object item : col) {
+                  if (item instanceof Module mod) {
+                     String clsName = mod.getClass().getSimpleName().toLowerCase(Locale.ROOT);
+                     String modName = String.valueOf(mod.getName()).toLowerCase(Locale.ROOT);
+                     if (clsName.contains("triggerbot") || modName.contains("triggerbot") || modName.contains("триггербот")) {
+                        cachedStandaloneTriggerBot = mod;
+                        return cachedStandaloneTriggerBot;
+                     }
+                  }
+               }
+            }
+         }
+      } catch (Throwable ignored) {
+      }
+      return null;
+   }
+
+   private static LivingEntity extractEntityField(Module mod) {
+      try {
+         for (Field f : mod.getClass().getDeclaredFields()) {
+            if (LivingEntity.class.isAssignableFrom(f.getType())) {
+               f.setAccessible(true);
+               Object val = f.get(mod);
+               if (val instanceof LivingEntity living) {
+                  return living;
+               }
+            }
+         }
+      } catch (Throwable ignored) {
+      }
+      return null;
+   }
+
+   private static double extractReachField(Module mod, double fallback) {
+      try {
+         for (Field f : mod.getClass().getDeclaredFields()) {
+            if (FloatSetting.class.isAssignableFrom(f.getType())) {
+               String name = f.getName().toLowerCase(Locale.ROOT);
+               if (name.contains("reach") || name.contains("range") || name.contains("dist")) {
+                  f.setAccessible(true);
+                  if (f.get(mod) instanceof FloatSetting fs) {
+                     return fs.getFloat();
+                  }
+               }
+            }
+         }
+      } catch (Throwable ignored) {
+      }
+      return fallback;
    }
 
    private static int healthColor(float ratio) {
