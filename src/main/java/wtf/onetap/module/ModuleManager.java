@@ -172,7 +172,7 @@ import wtf.onetap.module.render.Wings;
 import wtf.onetap.module.render.Zoom;
 import wtf.onetap.module.render.pet.Claude;
 import wtf.onetap.module.render.TalismanIndication;
-import wtf.onetap.module.render.CelestialHud
+import wtf.onetap.module.render.CelestialHud;
 
 
    
