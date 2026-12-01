@@ -1,5 +1,5 @@
 
-name: Create AspectDLC Models
+name: Create AspectDLC Texture Folders
 
 on:
   workflow_dispatch:
@@ -8,23 +8,34 @@ permissions:
   contents: write
 
 jobs:
-  create-folder:
+  create-folders:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Create item folder
+      - name: Create texture folders
         run: |
-          mkdir -p src/main/resources/assets/aspectdlc/models/item
-          touch src/main/resources/assets/aspectdlc/models/item/.gitkeep
+          BASE="src/main/resources/assets/aspectdlc/textures/item"
 
-      - name: Commit folder
+          mkdir -p "$BASE/ind_gingerbread"
+          mkdir -p "$BASE/ind_guardian"
+          mkdir -p "$BASE/ind_hallowen"
+          mkdir -p "$BASE/ind_pumpkin"
+          mkdir -p "$BASE/ind_rift"
+
+          touch "$BASE/ind_gingerbread/.gitkeep"
+          touch "$BASE/ind_guardian/.gitkeep"
+          touch "$BASE/ind_hallowen/.gitkeep"
+          touch "$BASE/ind_pumpkin/.gitkeep"
+          touch "$BASE/ind_rift/.gitkeep"
+
+      - name: Commit folders
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add src/main/resources/assets/aspectdlc/models/item/.gitkeep
-          git commit -m "Create aspectdlc models/item folder" || echo "Folder already exists"
+          git add src/main/resources/assets/aspectdlc/textures/item/
+          git commit -m "Create AspectDLC texture folders" || echo "Folders already exist"
           git push
           
