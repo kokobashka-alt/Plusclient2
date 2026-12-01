@@ -10,19 +10,9 @@ import wtf.onetap.util.MinecraftAccess;
 import java.util.Random;
 
 /**
- * KoprotRotation v5 — кинематический движок ротации, точно откалиброванный под первое
- * референс-видео (быстрый захват цели, мгновенный добор по вертикали при нокбэке и характерная
- * высокочастотная микротряска напряжённой кисти в ближнем бою без залипания в одной точке).
- *
- * Ключевые изменения относительно v4:
- * 1. Ускоренная пружинно-демпферная доводка (Yaw + Pitch) с нулевым лагом реакции в базовом/агрессивном
- *    профиле: камера быстро выходит на хитбокс при входе в файт и оперативно добирает цель вверх
- *    при подкидывании противника от ударов.
- * 2. Физиологический высокочастотный микротремор кисти (8–12 Гц + AR(2) + 1/f розовый шум):
- *    при удержании цели в клинче и в окне кликов добавлены частые, живые микродёргания в 1–2 пикселя
- *    вокруг груди, шеи и головы без периодического синуса и без зеркального ping-pong спама.
- * 3. Многозональный сканер поверхности хитбокса (лицо/визор <-> шея <-> плечи <-> верх груди)
- *    с быстрыми дугообразными переходами и инерционным проскоком на резких уклонениях.
+ * KoprotRotation v6 — кинематический движок ротации с естественной микротряской кисти в бою,
+ * быстрой пружинно-демпферной доводкой, ступенчатым сканером зон хитбокса и статистическим
+ * корректором дельт.
  */
 public class KoprotRotation implements MinecraftAccess {
 
@@ -70,7 +60,6 @@ public class KoprotRotation implements MinecraftAccess {
 
     private final Random random = new Random();
 
-    // Подсистемы кинематического пайплайна
     private final SessionBiomechanicalModel bioModel = new SessionBiomechanicalModel(random);
     private final KinematicTargetPredictor targetPredictor = new KinematicTargetPredictor();
     private final MultiZoneSurfaceScanner surfaceScanner = new MultiZoneSurfaceScanner(random);
@@ -96,7 +85,6 @@ public class KoprotRotation implements MinecraftAccess {
     private LivingEntity lastTarget = null;
     private double lastMaxRange = 3.0;
 
-    // Серийный контроль точности (естественные промахи на стрейфах и раз в серию ударов)
     private int consecutiveLandedHits = 0;
     private int nextForcedMissThreshold = 12;
     private boolean forcedMissScheduled = false;
@@ -133,8 +121,6 @@ public class KoprotRotation implements MinecraftAccess {
         this.currentYaw = yaw;
         this.currentPitch = clampedPitch;
 
-        // Гасим скорость мотора только при реальном внешнем рассогласовании углов (> 5.0°),
-        // сохраняя быстрый импульс доводки и инерцию дуг
         if (yawDiff > 5.0f || pitchDiff > 5.0f) {
             this.lastDeltaYaw = 0.0f;
             this.lastDeltaPitch = 0.0f;
@@ -242,10 +228,8 @@ public class KoprotRotation implements MinecraftAccess {
             wasAirborne = isAirborne;
         }
 
-        // 1. Эволюция сессионного профиля кисти (Ornstein-Uhlenbeck + утомление)
         bioModel.step(activeConfig);
 
-        // 2. Буфер зрительного восприятия + быстрое упреждение стрейфов и нокбэка по Y
         Vec3 perceivedPos = targetPredictor.observeAndPredict(
                 target,
                 bioModel.reactionLagTicks,
@@ -253,7 +237,6 @@ public class KoprotRotation implements MinecraftAccess {
         );
         AABB perceivedBox = target.getBoundingBox().move(perceivedPos.subtract(target.position()));
 
-        // 3. Многозональный сканер поверхности хитбокса (грудь <-> плечи <-> шея <-> лицо/шлем)
         Vec3 eyePos = client.player.getEyePosition();
         Vec3 playerVel = client.player.getDeltaMovement();
         double dist3D = eyePos.distanceTo(perceivedBox.getCenter());
@@ -274,7 +257,6 @@ public class KoprotRotation implements MinecraftAccess {
         float rawTargetYaw = baseAngles[0];
         float rawTargetPitch = baseAngles[1];
 
-        // 4. Модуляция боевой инерции (увод после удара, короткий перелёт на разворотах)
         boolean inAttackWindow = activeConfig.antiFreezeAttackWindow
                 && ((imminentAttackTicks >= 0 && imminentAttackTicks <= 4) || (ticksSinceLastAttack <= 4));
 
@@ -310,7 +292,6 @@ public class KoprotRotation implements MinecraftAccess {
             state = RotationState.TRACKING;
         }
 
-        // 5. Быстрый анизотропный пружинно-демпферный мотор второго порядка (Yaw + Pitch)
         float angularWidth = (float) Math.toDegrees(2.0 * Math.atan2(
                 Math.max(0.32, target.getBbWidth() * 0.5),
                 Math.max(0.45, dist3D)
@@ -330,7 +311,6 @@ public class KoprotRotation implements MinecraftAccess {
                 random
         );
 
-        // 6. Высокочастотная микротряска напряжённой кисти (8–12 Гц + AR(2) + 1/f шум)
         float[] shakeDelta = handShake.sample(
                 bioModel,
                 inAttackWindow,
@@ -342,7 +322,6 @@ public class KoprotRotation implements MinecraftAccess {
         float candidateDy = motorDelta[0] + shakeDelta[0];
         float candidateDp = motorDelta[1] + shakeDelta[1];
 
-        // 7. Фильтр вертикальной динамики (сохраняет быстрый добор после нокбэка и тряску по Y)
         candidateDp = pitchFilter.process(
                 candidateDy,
                 candidateDp,
@@ -351,7 +330,6 @@ public class KoprotRotation implements MinecraftAccess {
                 target.getDeltaMovement().y
         );
 
-        // 8. Статистический корректор распределения дельт (против ML/Shard/Polar детекторов)
         float[] guardedDelta = distributionGuard.conditionDelta(
                 candidateDy,
                 candidateDp,
@@ -359,7 +337,6 @@ public class KoprotRotation implements MinecraftAccess {
                 random
         );
 
-        // 9. Аппаратное GCD-квантование сенсора мыши Minecraft
         double sensitivity = getMouseSensitivity(client);
         float[] quantized = gcdQuantizer.quantize(
                 currentYaw,
@@ -375,7 +352,6 @@ public class KoprotRotation implements MinecraftAccess {
         currentPitch = Mth.clamp(currentPitch + lastDeltaPitch, -89.9f, 89.9f);
         disengageTicks = 0;
 
-        // 10. Аудит статистического окна
         distributionGuard.recordCommittedStep(lastDeltaYaw, lastDeltaPitch, ticksSinceLastAttack == 0);
     }
 
@@ -612,9 +588,9 @@ public class KoprotRotation implements MinecraftAccess {
         private int nextRegimeShiftTick;
         private GripProfile currentProfile = GripProfile.HYBRID_BALANCED;
 
-        float yawSpringOmega;      // Высокая собственная частота пружины по Yaw для быстрого захвата
-        float pitchSpringOmega;    // Быстрая вертикальная пружина для добора цели при нокбэке
-        float yawDampingRatio;     // Слабонедодемпфированное затухание для живого проскока
+        float yawSpringOmega;
+        float pitchSpringOmega;
+        float yawDampingRatio;
         float pitchDampingRatio;
         float motorNoiseGain;
         float tremorYawAmp;
@@ -646,7 +622,6 @@ public class KoprotRotation implements MinecraftAccess {
             this.fatigue = 0.14f + random.nextFloat() * 0.16f;
             this.reactionLagTicks = profile.baseReactionTicks;
 
-            // Быстрая доводка как в 1-м видео: Yaw 1.16..1.34, Pitch 0.96..1.14
             this.yawSpringOmega = this.targetYawOmega = Mth.clamp(
                     (1.18f + random.nextFloat() * 0.15f) * profile.responsivenessScale * speedMul,
                     0.78f,
@@ -663,7 +638,6 @@ public class KoprotRotation implements MinecraftAccess {
 
             this.motorNoiseGain = 0.062f + random.nextFloat() * 0.026f;
 
-            // Выраженная высокочастотная микротряска кисти при кликах (1-2 пикселя в клинче)
             this.tremorYawAmp = this.targetTremorYaw = (0.27f + random.nextFloat() * 0.08f) * profile.tremorScale * tremorMul;
             this.tremorPitchAmp = this.tremorYawAmp * 0.78f;
 
@@ -779,7 +753,6 @@ public class KoprotRotation implements MinecraftAccess {
             Vec3 delayedPos = posHistory[readIdx];
             Vec3 delayedVel = velHistory[readIdx];
 
-            // Более быстрое упреждение горизонтальных стрейфов и вертикального нокбэка
             double leadFactor = ticksSinceDirectionFlip <= 1 ? 0.22 : 0.54;
             double verticalLead = (delayedVel.y > 0.08 || isAirborne) ? 0.36 : 0.24;
 
@@ -870,13 +843,13 @@ public class KoprotRotation implements MinecraftAccess {
             for (int attempt = 0; attempt < 4 && nextZone == currentZone; attempt++) {
                 float r = rnd.nextFloat();
                 if (r < 0.35f) {
-                    nextZone = 0; // Лицо / визор / шлем
+                    nextZone = 0;
                 } else if (r < 0.62f) {
-                    nextZone = 1; // Шея / ключицы
+                    nextZone = 1;
                 } else if (r < 0.81f) {
-                    nextZone = 2; // Левое / правое плечо
+                    nextZone = 2;
                 } else {
-                    nextZone = 3; // Центр / верх груди
+                    nextZone = 3;
                 }
             }
             currentZone = nextZone;
@@ -886,23 +859,23 @@ public class KoprotRotation implements MinecraftAccess {
             double nz;
 
             switch (nextZone) {
-                case 0 -> { // Лицо / визор / лоб
+                case 0 -> {
                     nx = Mth.clamp(0.50 + rnd.nextGaussian() * 0.14, 0.30, 0.70);
                     nz = Mth.clamp(0.50 + rnd.nextGaussian() * 0.14, 0.30, 0.70);
                     ny = Mth.clamp(0.865 + rnd.nextGaussian() * 0.025, 0.82, 0.91);
                 }
-                case 2 -> { // Плечи и верх рук
+                case 2 -> {
                     double side = rnd.nextBoolean() ? 1.0 : -1.0;
                     nx = Mth.clamp(0.50 + side * (0.18 + rnd.nextDouble() * 0.12), 0.18, 0.82);
                     nz = Mth.clamp(0.50 + (rnd.nextBoolean() ? 1.0 : -1.0) * (0.14 + rnd.nextDouble() * 0.14), 0.18, 0.82);
                     ny = Mth.clamp(0.66 + rnd.nextGaussian() * 0.045, 0.57, 0.75);
                 }
-                case 3 -> { // Центр / верх груди
+                case 3 -> {
                     nx = Mth.clamp(0.50 + rnd.nextGaussian() * 0.18, 0.24, 0.76);
                     nz = Mth.clamp(0.50 + rnd.nextGaussian() * 0.18, 0.24, 0.76);
                     ny = Mth.clamp(0.545 + rnd.nextGaussian() * 0.040, 0.47, 0.62);
                 }
-                default -> { // Шея / ключицы
+                default -> {
                     nx = Mth.clamp(0.50 + rnd.nextGaussian() * 0.16, 0.25, 0.75);
                     nz = Mth.clamp(0.50 + rnd.nextGaussian() * 0.16, 0.25, 0.75);
                     ny = Mth.clamp(0.765 + rnd.nextGaussian() * 0.032, 0.71, 0.82);
@@ -921,7 +894,6 @@ public class KoprotRotation implements MinecraftAccess {
             );
 
             splineT = 0.0f;
-            // Быстрые переходы между зонами (6–11 тиков) как в первом видео
             splineRate = fastTransition
                     ? (0.115f + rnd.nextFloat() * 0.055f)
                     : (0.092f + rnd.nextFloat() * 0.050f);
@@ -1017,7 +989,7 @@ public class KoprotRotation implements MinecraftAccess {
     }
 
     // =========================================================================
-    // 4. Модулятор боевой инерции (резкий проскок на уклонении + быстрый возврат)
+    // 4. Модулятор боевой инерции
     // =========================================================================
     private static final class CombatInertiaModulator {
         private final Random random;
@@ -1071,7 +1043,6 @@ public class KoprotRotation implements MinecraftAccess {
         ) {
             float yawErr = Mth.wrapDegrees(targetYaw - currentYaw);
 
-            // Короткий инерционный перелёт при резком уходе противника в сторону (как на 0:06 1-го видео)
             if (forcedMissYaw == 0.0f
                     && recoveryTicks == 0
                     && Math.abs(yawErr) > 8.5f
@@ -1195,7 +1166,6 @@ public class KoprotRotation implements MinecraftAccess {
             float omegaY = bio.yawSpringOmega * fittsFactor * closeCombatBoost * acquireBoost;
             float zetaY = bio.yawDampingRatio;
 
-            // Быстрый Pitch для мгновенного добора после нокбэка и в прыжках
             float omegaP = bio.pitchSpringOmega * fittsFactor * closeCombatBoost * (isAirborne ? 0.96f : 1.04f);
             float zetaP = bio.pitchDampingRatio;
 
@@ -1217,7 +1187,6 @@ public class KoprotRotation implements MinecraftAccess {
                 stepPitch += Math.abs(stepYaw) * crossAxisCoupling;
             }
 
-            // Сигнал-зависимый моторный шум (Harris & Wolpert)
             float speed = (float) Math.hypot(stepYaw, stepPitch);
             if (speed > 0.65f) {
                 float sdnSigma = bio.motorNoiseGain * speed;
@@ -1225,7 +1194,6 @@ public class KoprotRotation implements MinecraftAccess {
                 stepPitch += Mth.clamp((float) rnd.nextGaussian() * (sdnSigma * 0.80f), -sdnSigma * 1.8f, sdnSigma * 1.8f);
             }
 
-            // Высокий предел рывка (Jerk limit) для резкого, отзывчивого выхода на хитбокс
             float maxJerkYaw = 21.0f + angularDist * 0.55f;
             float maxJerkPitch = 16.5f + angularDist * 0.45f;
             stepYaw = prevStepYaw + Mth.clamp(stepYaw - prevStepYaw, -maxJerkYaw, maxJerkYaw);
@@ -1238,10 +1206,7 @@ public class KoprotRotation implements MinecraftAccess {
     }
 
     // =========================================================================
-    // 6. Синтезатор высокочастотной микротряски напряжённой кисти (как в 1-м видео)
-    //    - Физиологический тремор пальцев/запястья 8–12 Гц (~2.0–2.6 тика/цикл)
-    //      с частотно-фазовым джиттером и огибающей по розовому шуму
-    //    - Быстрый AR(2)-шум + 1/f фликер-шум, усиливающийся в клинче и при кликах
+    // 6. Синтезатор высокочастотной микротряски напряжённой кисти
     // =========================================================================
     private static final class HighFreqHandShakeSynthesizer {
         private final Random random;
@@ -1273,7 +1238,6 @@ public class KoprotRotation implements MinecraftAccess {
         }
 
         void onClickPulse(Random rnd) {
-            // Импульс напряжения кисти в момент клика мышью
             clickBurstGain = Mth.clamp(clickBurstGain + 0.35f + rnd.nextFloat() * 0.25f, 0.0f, 0.85f);
             tremorPhaseYaw += (rnd.nextBoolean() ? 1.0 : -1.0) * (0.45 + rnd.nextDouble() * 0.65);
             tremorPhasePitch += (rnd.nextBoolean() ? 1.0 : -1.0) * (0.40 + rnd.nextDouble() * 0.60);
@@ -1288,13 +1252,11 @@ public class KoprotRotation implements MinecraftAccess {
         ) {
             clickBurstGain *= 0.72f;
 
-            // В ближнем бою (<= 2.6 блока) и при активном удержании цели тряска наиболее заметна
             float clinchBoost = dist3D < 2.65 ? 1.32f : 1.0f;
             float holdBoost = motorSpeed < 2.4 ? 1.24f : 0.92f;
             float windowGain = (inAttackWindow || ticksSinceAttack <= 4 ? 1.22f : 0.98f)
                     * clinchBoost * holdBoost * (1.0f + clickBurstGain * 0.55f);
 
-            // 1. Быстрый AR(2)-тремор кисти (низкая инерция -> частые короткие микросдвиги 1-2 px)
             float epsY = (float) random.nextGaussian() * bio.tremorYawAmp * windowGain;
             float epsP = (float) random.nextGaussian() * bio.tremorPitchAmp * windowGain;
 
@@ -1304,7 +1266,6 @@ public class KoprotRotation implements MinecraftAccess {
             arP1 = Mth.clamp(0.50f * arP1 - 0.22f * arP2 + epsP, -1.05f, 1.05f);
             arP2 = arP1;
 
-            // 2. Высокочастотный физиологический тремор (8–12 Гц на 20 TPS -> ~2.35 рад/тик с джиттером)
             tremorPhaseYaw += 2.28 + random.nextGaussian() * 0.44;
             tremorPhasePitch += 2.08 + random.nextGaussian() * 0.42;
 
@@ -1312,7 +1273,6 @@ public class KoprotRotation implements MinecraftAccess {
             float hfYaw = (float) Math.sin(tremorPhaseYaw) * bio.tremorYawAmp * 0.62f * env * windowGain;
             float hfPitch = (float) Math.sin(tremorPhasePitch) * bio.tremorPitchAmp * 0.62f * env * windowGain;
 
-            // 3. Широкополосный 1/f розовый шум
             float flickerY = pinkYaw.next() * bio.tremorYawAmp * 0.72f;
             float flickerP = pinkPitch.next() * bio.tremorPitchAmp * 0.72f;
 
@@ -1321,7 +1281,7 @@ public class KoprotRotation implements MinecraftAccess {
     }
 
     // =========================================================================
-    // 7. Фильтр вертикальной динамики (быстрый добор после нокбэка + тряска по Y)
+    // 7. Фильтр вертикальной динамики
     // =========================================================================
     private static final class PitchDynamicsFilter {
         private float smoothedPitchDelta = 0.0f;
@@ -1339,11 +1299,9 @@ public class KoprotRotation implements MinecraftAccess {
                 ticksInAir = 0;
             }
 
-            // Минимальная задержка только в самый первый тик отрыва от земли
             float takeoffLag = (isAirborne && ticksInAir == 1) ? 0.80f : 1.0f;
             float adjusted = deltaPitch * takeoffLag;
 
-            // Широкий коридор по Pitch для мгновенного добора цели при нокбэке и прыжках
             float maxPitchBound = isAirborne ? 13.5f : Math.max(5.5f, Math.abs(deltaYaw) * 1.25f + 5.0f);
             adjusted = Mth.clamp(adjusted, -maxPitchBound, maxPitchBound);
 
@@ -1354,7 +1312,7 @@ public class KoprotRotation implements MinecraftAccess {
     }
 
     // =========================================================================
-    // 8. Статистический корректор распределения дельт (против детектов ML/Shard)
+    // 8. Статистический корректор распределения дельт
     // =========================================================================
     private static final class StatisticalDistributionGuard {
         private static final int WINDOW = 32;
@@ -1375,15 +1333,12 @@ public class KoprotRotation implements MinecraftAccess {
             float outDy = dy;
             float outDp = dp;
 
-            // Гарантируем живое микродвижение даже при плотном удержании в упор
             if (Math.hypot(outDy, outDp) < (inAttackWindow ? 0.20f : 0.14f)) {
                 float microNudge = (0.20f + rnd.nextFloat() * 0.26f) * (rnd.nextBoolean() ? 1.0f : -1.0f);
                 outDy += microNudge;
                 outDp += (0.14f + rnd.nextFloat() * 0.20f) * (rnd.nextBoolean() ? 1.0f : -1.0f);
             }
 
-            // Подавляем только искусственные зеркальные ping-pong развороты большой амплитуды,
-            // не затрагивая естественную микротряску 0.2°–0.6°
             if (count >= 2) {
                 int prev1 = (ptr - 1 + WINDOW) % WINDOW;
                 float lastDy = dyRing[prev1];
