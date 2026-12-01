@@ -2,23 +2,34 @@ package wtf.onetap.module.render;
 
 import com.mojang.blaze3d.textures.GpuTextureView;
 import com.mojang.blaze3d.vertex.BufferBuilder;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Locale;
 import java.util.concurrent.ThreadLocalRandom;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.Mth;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.item.MaceItem;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
+import wtf.onetap.Onetap;
 import wtf.onetap.animation.Animation;
 import wtf.onetap.animation.Easing;
 import wtf.onetap.annotation.EventTarget;
 import wtf.onetap.annotation.ModuleInformation;
+import wtf.onetap.combat.AimUtil;
+import wtf.onetap.combat.CombatTargetHolder;
 import wtf.onetap.event.EventPriority;
 import wtf.onetap.event.Render3DEvent;
 import wtf.onetap.module.Category;
 import wtf.onetap.module.Module;
+import wtf.onetap.module.combat.AimAssist;
 import wtf.onetap.module.combat.KillAura;
 import wtf.onetap.render.BoltRenderer;
 import wtf.onetap.render.Box3DRenderer;
@@ -30,8 +41,18 @@ import wtf.onetap.setting.FloatSetting;
 import wtf.onetap.setting.ModeSetting;
 import wtf.onetap.util.MinecraftAccess;
 
-@ModuleInformation(name = "TargetESP", description = "Подсвечивает текущую цель KillAura", category = Category.RENDER)
+@ModuleInformation(name = "TargetESP", description = "Подсвечивает текущую цель KillAura и TriggerBot", category = Category.RENDER)
 public class TargetESP extends Module {
+   private static boolean reflectionInitialized = false;
+   private static Field aimAssistTriggerBotField;
+   private static Field aimAssistTargetField;
+   private static Field aimAssistReachField;
+   private static Field aimAssistMaceField;
+   private static Field aimAssistMaceDistField;
+   private static Method combatHolderAimAssistGetter;
+   private static Method combatHolderTriggerBotGetter;
+   private static Module cachedStandaloneTriggerBot;
+   private static boolean standaloneTriggerBotSearched = false;
    private static final Identifier IDENTIFIER = Identifier.fromNamespaceAndPath("onetap", "images/marker.png");
    private static final Identifier IDENTIFIER2 = Identifier.fromNamespaceAndPath("onetap", "images/glow.png");
    private static final Identifier IDENTIFIER3 = Identifier.fromNamespaceAndPath("onetap", "images/target.png");
@@ -134,7 +155,7 @@ public class TargetESP extends Module {
    @EventTarget(priority = EventPriority.HIGH)
    private void onRender3D(Render3DEvent event) {
       if (MinecraftAccess.MINECRAFT.level != null && MinecraftAccess.MINECRAFT.player != null) {
-         LivingEntity livingEntity4 = KillAura.livingEntity;
+         LivingEntity livingEntity4 = this.findTarget();
          if (livingEntity4 != null && livingEntity4.isAlive()) {
             if (this.livingEntity == null) {
                this.livingEntity = livingEntity4;
@@ -215,6 +236,277 @@ public class TargetESP extends Module {
          this.clear();
          this.doubleValue2 = this.doubleValue3 = this.doubleValue4 = Double.NaN;
       }
+   }
+
+   private LivingEntity findTarget() {
+      if (KillAura.livingEntity != null && KillAura.livingEntity.isAlive()) {
+         return KillAura.livingEntity;
+      }
+
+      KillAura killAura = Onetap.MODULE_MANAGER.get(KillAura.class);
+      if (killAura != null && killAura.isEnabled() && killAura.getLivingEntity2() != null && killAura.getLivingEntity2().isAlive()) {
+         return killAura.getLivingEntity2();
+      }
+
+      LivingEntity triggerBotTarget = this.findTriggerBotTarget();
+      if (triggerBotTarget != null && triggerBotTarget.isAlive()) {
+         return triggerBotTarget;
+      }
+
+      return null;
+   }
+
+   private LivingEntity findTriggerBotTarget() {
+      if (MinecraftAccess.MINECRAFT.player == null || MinecraftAccess.MINECRAFT.level == null) {
+         return null;
+      }
+
+      initReflectionOnce();
+
+      // 1. TriggerBot внутри модуля AimAssist
+      AimAssist aimAssist = Onetap.MODULE_MANAGER.get(AimAssist.class);
+      if (aimAssist != null && aimAssist.isEnabled() && isAimAssistTriggerBotEnabled(aimAssist)) {
+         LivingEntity locked = getAimAssistActiveTarget(aimAssist);
+         if (isValidDisplayEntity(locked)) {
+            return locked;
+         }
+
+         double reach = getAimAssistReach(aimAssist);
+         LivingEntity lookedAt = findEntityUnderCrosshair(reach);
+         if (isValidDisplayEntity(lookedAt)) {
+            return lookedAt;
+         }
+      }
+
+      // 2. Отдельный модуль TriggerBot (если зарегистрирован в MODULE_MANAGER)
+      Module standaloneTb = getStandaloneTriggerBotModule();
+      if (standaloneTb != null && standaloneTb.isEnabled()) {
+         LivingEntity holderTarget = invokeHolderGetter(combatHolderTriggerBotGetter);
+         if (isValidDisplayEntity(holderTarget)) {
+            return holderTarget;
+         }
+
+         LivingEntity moduleTarget = extractEntityField(standaloneTb);
+         if (isValidDisplayEntity(moduleTarget)) {
+            return moduleTarget;
+         }
+
+         double reach = extractReachField(standaloneTb, 4.5);
+         LivingEntity lookedAt = findEntityUnderCrosshair(reach);
+         if (isValidDisplayEntity(lookedAt)) {
+            return lookedAt;
+         }
+      }
+
+      return null;
+   }
+
+   private static boolean isValidDisplayEntity(LivingEntity entity) {
+      return entity != null
+            && entity.isAlive()
+            && !entity.isRemoved()
+            && MinecraftAccess.MINECRAFT.player != null
+            && entity.getId() != MinecraftAccess.MINECRAFT.player.getId();
+   }
+
+   private static LivingEntity findEntityUnderCrosshair(double maxReach) {
+      if (MinecraftAccess.MINECRAFT.player == null || MinecraftAccess.MINECRAFT.level == null || maxReach <= 0.0) {
+         return null;
+      }
+
+      Vec3 eye = MinecraftAccess.MINECRAFT.player.getEyePosition();
+      AABB box = MinecraftAccess.MINECRAFT.player.getBoundingBox().inflate(maxReach + 1.5);
+      LivingEntity closest = null;
+      double bestDistSq = maxReach * maxReach + 1.0;
+
+      for (Entity entity : MinecraftAccess.MINECRAFT.level.getEntities(MinecraftAccess.MINECRAFT.player, box, e -> e.isPickable() && !e.isSpectator())) {
+         if (!(entity instanceof LivingEntity living) || !living.isAlive()) {
+            continue;
+         }
+         if (!AimUtil.isLookingAtEntity(living, null, maxReach)) {
+            continue;
+         }
+         double distSq = living.getBoundingBox().distanceToSqr(eye);
+         if (distSq < bestDistSq) {
+            bestDistSq = distSq;
+            closest = living;
+         }
+      }
+
+      return closest;
+   }
+
+   private static void initReflectionOnce() {
+      if (reflectionInitialized) {
+         return;
+      }
+      reflectionInitialized = true;
+
+      try {
+         aimAssistTriggerBotField = AimAssist.class.getDeclaredField("triggerBot");
+         aimAssistTriggerBotField.setAccessible(true);
+      } catch (Throwable ignored) {
+      }
+
+      try {
+         aimAssistTargetField = AimAssist.class.getDeclaredField("target");
+         aimAssistTargetField.setAccessible(true);
+      } catch (Throwable ignored) {
+      }
+
+      try {
+         aimAssistReachField = AimAssist.class.getDeclaredField("reach");
+         aimAssistReachField.setAccessible(true);
+      } catch (Throwable ignored) {
+      }
+
+      try {
+         aimAssistMaceField = AimAssist.class.getDeclaredField("mace");
+         aimAssistMaceField.setAccessible(true);
+      } catch (Throwable ignored) {
+      }
+
+      try {
+         aimAssistMaceDistField = AimAssist.class.getDeclaredField("maceDistance");
+         aimAssistMaceDistField.setAccessible(true);
+      } catch (Throwable ignored) {
+      }
+
+      for (Method m : CombatTargetHolder.class.getDeclaredMethods()) {
+         if (m.getParameterCount() == 0 && LivingEntity.class.isAssignableFrom(m.getReturnType())) {
+            String name = m.getName().toLowerCase(Locale.ROOT);
+            m.setAccessible(true);
+            if (name.contains("aimassist")) {
+               combatHolderAimAssistGetter = m;
+            } else if (name.contains("trigger")) {
+               combatHolderTriggerBotGetter = m;
+            }
+         }
+      }
+   }
+
+   private static boolean isAimAssistTriggerBotEnabled(AimAssist aimAssist) {
+      if (aimAssistTriggerBotField == null) {
+         return false;
+      }
+      try {
+         Object val = aimAssistTriggerBotField.get(aimAssist);
+         if (val instanceof BooleanSetting setting) {
+            return Boolean.TRUE.equals(setting.getValue());
+         }
+      } catch (Throwable ignored) {
+      }
+      return false;
+   }
+
+   private static LivingEntity getAimAssistActiveTarget(AimAssist aimAssist) {
+      LivingEntity fromHolder = invokeHolderGetter(combatHolderAimAssistGetter);
+      if (fromHolder != null) {
+         return fromHolder;
+      }
+      if (aimAssistTargetField != null) {
+         try {
+            Object val = aimAssistTargetField.get(aimAssist);
+            if (val instanceof LivingEntity living) {
+               return living;
+            }
+         } catch (Throwable ignored) {
+         }
+      }
+      return null;
+   }
+
+   private static double getAimAssistReach(AimAssist aimAssist) {
+      double baseReach = 4.5;
+      try {
+         if (aimAssistReachField != null && aimAssistReachField.get(aimAssist) instanceof FloatSetting fs) {
+            baseReach = fs.getFloat();
+         }
+         if (aimAssistMaceField != null
+               && aimAssistMaceField.get(aimAssist) instanceof BooleanSetting maceEnabled
+               && Boolean.TRUE.equals(maceEnabled.getValue())
+               && MinecraftAccess.MINECRAFT.player != null
+               && MinecraftAccess.MINECRAFT.player.getMainHandItem().getItem() instanceof MaceItem
+               && aimAssistMaceDistField != null
+               && aimAssistMaceDistField.get(aimAssist) instanceof FloatSetting maceFs) {
+            return maceFs.getFloat();
+         }
+      } catch (Throwable ignored) {
+      }
+      return baseReach;
+   }
+
+   private static LivingEntity invokeHolderGetter(Method method) {
+      if (method == null) {
+         return null;
+      }
+      try {
+         Object res = method.invoke(null);
+         return res instanceof LivingEntity living ? living : null;
+      } catch (Throwable ignored) {
+         return null;
+      }
+   }
+
+   private static Module getStandaloneTriggerBotModule() {
+      if (standaloneTriggerBotSearched) {
+         return cachedStandaloneTriggerBot;
+      }
+      standaloneTriggerBotSearched = true;
+      try {
+         for (Field f : Onetap.MODULE_MANAGER.getClass().getDeclaredFields()) {
+            f.setAccessible(true);
+            Object val = f.get(Onetap.MODULE_MANAGER);
+            if (val instanceof Collection<?> col) {
+               for (Object item : col) {
+                  if (item instanceof Module mod) {
+                     String clsName = mod.getClass().getSimpleName().toLowerCase(Locale.ROOT);
+                     String modName = String.valueOf(mod.getName()).toLowerCase(Locale.ROOT);
+                     if (clsName.contains("triggerbot") || modName.contains("triggerbot") || modName.contains("триггербот")) {
+                        cachedStandaloneTriggerBot = mod;
+                        return cachedStandaloneTriggerBot;
+                     }
+                  }
+               }
+            }
+         }
+      } catch (Throwable ignored) {
+      }
+      return null;
+   }
+
+   private static LivingEntity extractEntityField(Module mod) {
+      try {
+         for (Field f : mod.getClass().getDeclaredFields()) {
+            if (LivingEntity.class.isAssignableFrom(f.getType())) {
+               f.setAccessible(true);
+               Object val = f.get(mod);
+               if (val instanceof LivingEntity living) {
+                  return living;
+               }
+            }
+         }
+      } catch (Throwable ignored) {
+      }
+      return null;
+   }
+
+   private static double extractReachField(Module mod, double fallback) {
+      try {
+         for (Field f : mod.getClass().getDeclaredFields()) {
+            if (FloatSetting.class.isAssignableFrom(f.getType())) {
+               String name = f.getName().toLowerCase(Locale.ROOT);
+               if (name.contains("reach") || name.contains("range") || name.contains("dist")) {
+                  f.setAccessible(true);
+                  if (f.get(mod) instanceof FloatSetting fs) {
+                     return fs.getFloat();
+                  }
+               }
+            }
+         }
+      } catch (Throwable ignored) {
+      }
+      return fallback;
    }
 
    private void m_0(Render3DEvent event, LivingEntity livingEntity4, float floatValue14, boolean flag2) {
