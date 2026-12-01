@@ -234,8 +234,7 @@ public class KoprotRotation implements MinecraftAccess {
         }
 
         if (isAirborne != wasAirborne) {
-            surfaceScanner.onJumpPhaseChanged(isAirborne, random);
-            springMotor.onImpulse(random, 0.22f);
+            // Не меняем целевую высоту при прыжке — исключаем корреляцию player.deltaMovement.y -> deltaPitch
             wasAirborne = isAirborne;
         }
 
@@ -307,6 +306,10 @@ public class KoprotRotation implements MinecraftAccess {
             state = RotationState.TRACKING;
         }
 
+        // Проверяем, находится ли луч уже внутри хитбокса с комфортным запасом
+        boolean crosshairComfortablyOnBox = isCrosshairNearTarget(target, Math.max(lastMaxRange, dist3D + 0.5), -0.05);
+        boolean crosshairOnBox = crosshairComfortablyOnBox || isCrosshairNearTarget(target, Math.max(lastMaxRange, dist3D + 0.5), 0.02);
+
         // 5. Анизотропный пружинно-демпферный мотор второго порядка (раздельная динамика Yaw и Pitch)
         float angularWidth = (float) Math.toDegrees(2.0 * Math.atan2(
                 Math.max(0.32, target.getBbWidth() * 0.5),
@@ -322,6 +325,7 @@ public class KoprotRotation implements MinecraftAccess {
                 bioModel,
                 inertiaModulator.getComplianceFactor(inAttackWindow, applyingForcedMiss),
                 isAirborne,
+                crosshairOnBox,
                 dist3D,
                 random
         );
@@ -337,11 +341,14 @@ public class KoprotRotation implements MinecraftAccess {
         float candidateDy = motorDelta[0] + tremorDelta[0];
         float candidateDp = motorDelta[1] + tremorDelta[1];
 
-        // 7. Фильтр вертикальной динамики (естественная инерция по Pitch при прыжках, без "приклеенности")
+        // 7. Фильтр вертикальной динамики (почти неподвижный Pitch, когда луч на хитбоксе и в прыжке)
         candidateDp = pitchLagFilter.process(
                 candidateDy,
                 candidateDp,
+                tremorDelta[1],
                 isAirborne,
+                crosshairComfortablyOnBox,
+                crosshairOnBox,
                 playerVel.y,
                 target.getDeltaMovement().y
         );
@@ -795,30 +802,15 @@ public class KoprotRotation implements MinecraftAccess {
 
     // =========================================================================
     // 3. Сканер поверхности хитбокса на базе кубических сплайнов Эрмита:
-    //    - Одна стабильная точка в верхней части торса на цель (почти без мультипоинта, как на видео)
-    //    - Редкая медленная подстройка якоря, микродрейф <1% хитбокса
-    //    - Небольшое упреждение по относительной скорости цели
+    //    - Без искусственной фиксации в 1 точке головы
+    //    - Живое перетекание по верхней груди, плечам, шее и голове
+    //    - Смещение точки контакта вдоль стрейфа и инерции удара (как на видео)
     // =========================================================================
     private static final class HermiteSurfaceScanner {
         private final Random random;
         private final VossPinkNoise noiseX;
         private final VossPinkNoise noiseY;
         private final VossPinkNoise noiseZ;
-
-        // Якорная модель: одна точка наводки на цель, без блуждания по хитбоксу.
-        // Значения относительные (0..1 внутри AABB). Некалиброваны по игре, взяты из оценки видео.
-        private static final double ANCHOR_SPREAD_XZ = 0.045;
-        private static final double ANCHOR_SPREAD_Y = 0.030;
-        private static final double ANCHOR_Y_GROUND = 0.72;
-        // В прыжке цель — голова (центр головы игрока ~0,90 высоты AABB)
-        private static final double HEAD_Y = 0.90;
-        private static final double HEAD_SPREAD_Y = 0.025;
-        private static final int JUMP_BLEND_MIN_TICKS = 6;
-        private static final int JUMP_BLEND_SPAN_TICKS = 5;
-        private static final double DRIFT_AMP_XZ = 0.006;
-        private static final double DRIFT_AMP_Y = 0.004;
-        private static final int RETARGET_MIN_TICKS = 60;
-        private static final int RETARGET_SPAN_TICKS = 60;
 
         private Vec3 p0 = new Vec3(0.50, 0.74, 0.50);
         private Vec3 v0 = Vec3.ZERO;
@@ -829,8 +821,6 @@ public class KoprotRotation implements MinecraftAccess {
         private float splineRate = 0.065f;
         private float postHitFollowBiasX = 0.0f;
         private float postHitFollowBiasY = 0.0f;
-        // 1.0 на земле (кэп по нижней части цели выше игрока активен), 0.0 в воздухе; меняется плавно
-        private double lowerCapWeight = 1.0;
 
         HermiteSurfaceScanner(Random random) {
             this.random = random;
@@ -846,56 +836,57 @@ public class KoprotRotation implements MinecraftAccess {
             v1 = Vec3.ZERO;
             splineT = 1.0f;
             splineRate = 0.065f;
-            lowerCapWeight = 1.0;
             postHitFollowBiasX = 0.0f;
             postHitFollowBiasY = 0.0f;
         }
 
         void onTargetAcquired(Random rnd, boolean isAirborne) {
-            p0 = new Vec3(0.50, isAirborne ? HEAD_Y : ANCHOR_Y_GROUND, 0.50);
+            p0 = new Vec3(0.50, 0.69, 0.50);
             v0 = Vec3.ZERO;
-            scheduleNextSpline(rnd, isAirborne, ANCHOR_SPREAD_XZ);
-        }
-
-        void onJumpPhaseChanged(boolean isAirborne, Random rnd) {
-            // Отрыв/приземление: быстрый, но плавный переход якоря между грудью (земля) и головой (воздух)
-            scheduleNextSpline(rnd, isAirborne, ANCHOR_SPREAD_XZ);
-            splineRate = 1.0f / (JUMP_BLEND_MIN_TICKS + rnd.nextInt(JUMP_BLEND_SPAN_TICKS));
-
+            scheduleNextSpline(rnd, 0.14);
         }
 
         void onHitImpacted(Random rnd, boolean isAirborne, float lastDeltaYaw) {
             // После удара прицел чуть проскальзывает в сторону движения кисти и слегка вниз
-            // Удар не сдвигает точку наводки: инерционный увод прицела делает CombatInertiaModulator по углам
-            postHitFollowBiasX = 0.0f;
-            postHitFollowBiasY = 0.0f;
+            float dir = Math.abs(lastDeltaYaw) > 0.15f ? Math.signum(lastDeltaYaw) : (rnd.nextBoolean() ? 1.0f : -1.0f);
+            postHitFollowBiasX = Mth.clamp(dir * (0.06f + rnd.nextFloat() * 0.07f), -0.15f, 0.15f);
+            postHitFollowBiasY = -(0.025f + rnd.nextFloat() * 0.04f);
+
+            if (splineT > 0.55f) {
+                scheduleNextSpline(rnd, 0.12);
+            }
         }
 
-        private void scheduleNextSpline(Random rnd, boolean isAirborne, double spreadXZ) {
+        private void scheduleNextSpline(Random rnd, double spreadXZ) {
             Vec3 currentPos = evalHermitePos(p0, v0, p1, v1, splineT);
             Vec3 currentVel = evalHermiteVel(p0, v0, p1, v1, splineT).scale(0.35);
 
             p0 = currentPos;
             v0 = currentVel;
 
-            double nx = Mth.clamp(0.50 + rnd.nextGaussian() * spreadXZ, 0.40, 0.60);
-            double nz = Mth.clamp(0.50 + rnd.nextGaussian() * spreadXZ, 0.40, 0.60);
+            double nx = Mth.clamp(0.50 + rnd.nextGaussian() * spreadXZ, 0.24, 0.76);
+            double nz = Mth.clamp(0.50 + rnd.nextGaussian() * spreadXZ, 0.24, 0.76);
 
-            // В воздухе якорь только на голове (0.84..0.96), на земле — верхняя часть торса (0.62..0.80)
-            double baseHeight = isAirborne ? HEAD_Y : ANCHOR_Y_GROUND;
-            double heightSpread = isAirborne ? HEAD_SPREAD_Y : ANCHOR_SPREAD_Y;
+            // Единая рабочая зона: верхняя грудь / плечи (0.60..0.78) без подъема в голову при прыжке.
+            // Когда игрок подпрыгивает, луч естественным образом проходит через шею/голову без рывка Pitch.
+            double baseHeight = 0.69;
+            double heightSpread = 0.045;
             double ny = Mth.clamp(
                     baseHeight + rnd.nextGaussian() * heightSpread,
-                    isAirborne ? 0.84 : 0.62,
-                    isAirborne ? 0.96 : 0.80
+                    0.58,
+                    0.79
             );
 
             p1 = new Vec3(nx, ny, nz);
-            v1 = Vec3.ZERO;
+            v1 = new Vec3(
+                    rnd.nextGaussian() * 0.08,
+                    rnd.nextGaussian() * 0.025,
+                    rnd.nextGaussian() * 0.08
+            );
 
             splineT = 0.0f;
-            // Редкая плавная подстройка якоря раз в 60-120 тиков
-            splineRate = 1.0f / (RETARGET_MIN_TICKS + rnd.nextInt(RETARGET_SPAN_TICKS));
+            // Плавное движение по сплайну за ~14-24 тика
+            splineRate = 0.042f + rnd.nextFloat() * 0.032f;
         }
 
         Vec3 evaluateAimPoint(
@@ -910,7 +901,7 @@ public class KoprotRotation implements MinecraftAccess {
                 int ticksSinceAttack
         ) {
             if (splineT >= 1.0f) {
-                scheduleNextSpline(random, isAirborne, ANCHOR_SPREAD_XZ);
+                scheduleNextSpline(random, isAirborne ? 0.10 : 0.13);
             } else {
                 splineT = Math.min(1.0f, splineT + splineRate);
             }
@@ -922,21 +913,18 @@ public class KoprotRotation implements MinecraftAccess {
             postHitFollowBiasY *= 0.82f;
 
             // Непрерывный 1/f дрейф точки прицеливания по поверхности хитбокса
-            double driftAmp = DRIFT_AMP_XZ + bio.fatigue * 0.003;
+            double driftAmp = 0.028 + bio.fatigue * 0.016;
             double ox = noiseX.next() * driftAmp;
-            double oy = noiseY.next() * DRIFT_AMP_Y;
+            double oy = noiseY.next() * 0.016;
             double oz = noiseZ.next() * driftAmp;
 
             // Учёт относительного движения при стрейфах (создаёт естественное отставание по краю хитбокса)
             Vec3 relVel = targetVel.subtract(playerVel);
-            double relLeadX = Mth.clamp(relVel.x * 0.10, -0.06, 0.06);
-            double relLeadZ = Mth.clamp(relVel.z * 0.10, -0.06, 0.06);
-
-            double minY = isAirborne ? 0.82 : 0.50;
-            double maxY = isAirborne ? 0.97 : 0.88;
+            double relLeadX = Mth.clamp(relVel.x * 0.14, -0.10, 0.10);
+            double relLeadZ = Mth.clamp(relVel.z * 0.14, -0.10, 0.10);
 
             double normX = Mth.clamp(splinePos.x + ox + relLeadX + postHitFollowBiasX, 0.20, 0.80);
-            double normY = Mth.clamp(splinePos.y + oy + postHitFollowBiasY, minY, maxY);
+            double normY = Mth.clamp(splinePos.y + oy + postHitFollowBiasY, 0.56, 0.81);
             double normZ = Mth.clamp(splinePos.z + oz + relLeadZ, 0.20, 0.80);
 
             double wx = Mth.lerp(normX, box.minX, box.maxX);
@@ -958,11 +946,10 @@ public class KoprotRotation implements MinecraftAccess {
 
             // Если противник выше игрока (например, подпрыгнул или стоит на блоке) —
             // естественно целимся в нижнюю/среднюю часть хитбокса, как на видео при выходе из ямы
-            lowerCapWeight = isAirborne ? Math.max(0.0, lowerCapWeight - 0.15) : Math.min(1.0, lowerCapWeight + 0.15);
             double heightDelta = box.minY - eyePos.y;
-            if (heightDelta > 0.35 && lowerCapWeight > 0.0) {
+            if (heightDelta > 0.35) {
                 double lowerCapY = Mth.lerp(0.42, box.minY, box.maxY);
-                wy = Mth.lerp(lowerCapWeight, wy, Math.min(wy, lowerCapY));
+                wy = Math.min(wy, lowerCapY);
             }
 
             return new Vec3(wx, wy, wz);
@@ -1145,6 +1132,7 @@ public class KoprotRotation implements MinecraftAccess {
                 SessionBiomechanicalModel bio,
                 float complianceFactor,
                 boolean isAirborne,
+                boolean crosshairOnBox,
                 double dist3D,
                 Random rnd
         ) {
@@ -1175,9 +1163,11 @@ public class KoprotRotation implements MinecraftAccess {
             float omegaY = bio.yawSpringOmega * fittsFactor * closeCombatBoost;
             float zetaY = bio.yawDampingRatio;
 
-            // По Pitch делаем более мягкую частоту, чтобы в прыжке камера не была "приварена" к голове
-            float omegaP = bio.pitchSpringOmega * fittsFactor * (isAirborne ? 0.88f : 0.96f);
-            float zetaP = bio.pitchDampingRatio;
+            // По Pitch: если луч уже на хитбоксе (особенно в прыжке), почти не тянем вертикаль,
+            // как на видео (рука ведет горизонталь, а вертикаль почти неподвижна)
+            float pitchEngagement = crosshairOnBox ? (isAirborne ? 0.18f : 0.32f) : (isAirborne ? 0.58f : 0.92f);
+            float omegaP = bio.pitchSpringOmega * fittsFactor * pitchEngagement;
+            float zetaP = crosshairOnBox ? Math.max(bio.pitchDampingRatio, 1.15f) : bio.pitchDampingRatio;
 
             // Полунеявное интегрирование Эйлера (Semi-implicit Euler) для пружины 2-го порядка
             float accelYaw = (omegaY * omegaY) * errYaw - (2.0f * zetaY * omegaY) * velYaw;
@@ -1267,33 +1257,48 @@ public class KoprotRotation implements MinecraftAccess {
     // =========================================================================
     private static final class PitchLagFilter {
         private float smoothedPitchDelta = 0.0f;
-        private int ticksInAir = 0;
 
         void reset() {
             smoothedPitchDelta = 0.0f;
-            ticksInAir = 0;
         }
 
-        float process(float deltaYaw, float deltaPitch, boolean isAirborne, double selfVelY, double targetVelY) {
-            if (isAirborne) {
-                ticksInAir++;
-            } else {
-                ticksInAir = 0;
+        float process(
+                float deltaYaw,
+                float deltaPitch,
+                float tremorPitch,
+                boolean isAirborne,
+                boolean crosshairComfortablyOnBox,
+                boolean crosshairOnBox,
+                double selfVelY,
+                double targetVelY
+        ) {
+            // Когда луч уже уверенно на хитбоксе, подавляем искусственный довод по Pitch на 80-90%,
+            // оставляя только живой микротремор — прицел не прыгает вверх-вниз при каждом прыжке
+            if (crosshairComfortablyOnBox) {
+                float suppression = isAirborne ? 0.10f : 0.18f;
+                float residual = (deltaPitch - tremorPitch) * suppression + tremorPitch * 0.85f;
+                float cap = isAirborne ? 0.42f : 0.65f;
+                residual = Mth.clamp(residual, -cap, cap);
+                smoothedPitchDelta = Mth.lerp(0.55f, smoothedPitchDelta, residual);
+                return smoothedPitchDelta;
             }
 
-            // В первые 2 тика отрыва от земли человек не компенсирует прыжок мгновенно;
-            // при вертикальном движении цели в яме/на ступеньках (как во втором видео) добавляем мягкую инерцию
-            float takeoffLag = (isAirborne && ticksInAir <= 2) ? 0.58f : 1.0f;
-            float targetVerticalMotionWeight = Math.abs(targetVelY) > 0.08 ? 0.88f : 1.0f;
-            float adjusted = deltaPitch * takeoffLag * targetVerticalMotionWeight;
+            if (crosshairOnBox) {
+                float suppression = isAirborne ? 0.22f : 0.35f;
+                float residual = (deltaPitch - tremorPitch) * suppression + tremorPitch * 0.90f;
+                float cap = isAirborne ? 0.85f : 1.25f;
+                residual = Mth.clamp(residual, -cap, cap);
+                smoothedPitchDelta = Mth.lerp(0.60f, smoothedPitchDelta, residual);
+                return smoothedPitchDelta;
+            }
 
-            // Ограничиваем вертикальный рывок относительно горизонтального движения,
-            // оставляя живой ход при прыжках и перепадах высот
-            float maxPitchBound = isAirborne ? 11.5f : Math.max(1.2f, Math.abs(deltaYaw) * 1.05f + 1.85f);
+            // Если цель реально ушла из прицела по высоте (яма / ступеньки / падение), плавно доводим Pitch
+            float airDamp = isAirborne ? 0.62f : 0.92f;
+            float adjusted = deltaPitch * airDamp;
+            float maxPitchBound = isAirborne ? 5.2f : Math.max(1.2f, Math.abs(deltaYaw) * 0.85f + 1.6f);
             adjusted = Mth.clamp(adjusted, -maxPitchBound, maxPitchBound);
 
-            // Чуть более плавный фильтр вертикальной скорости (меньше дёрганий по Pitch)
-            smoothedPitchDelta = Mth.lerp(0.68f, smoothedPitchDelta, adjusted);
+            smoothedPitchDelta = Mth.lerp(0.62f, smoothedPitchDelta, adjusted);
             return smoothedPitchDelta;
         }
     }
