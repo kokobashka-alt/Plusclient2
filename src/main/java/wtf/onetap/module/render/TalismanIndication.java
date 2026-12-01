@@ -39,6 +39,12 @@ public class TalismanIndication extends Module {
    private static final Identifier CRUSHER_BOOTS_MODEL = Identifier.fromNamespaceAndPath("aspectdlc", "crusher_boots");
    private static final Identifier THORNS_ARMOR_MODEL = Identifier.fromNamespaceAndPath("aspectdlc", "thorns_armor");
 
+   /** Animated totem packs (name shown in the menu, resource key under assets/onetap/items/ind_<key>_<frame>.json). */
+   private static final String[] PACK_NAMES = {"Тыквенная луна", "Разлом", "Призрачный страж", "Пряничный шарм", "Ночь ведьм"};
+   private static final String[] PACK_KEYS = {"pumpkin", "rift", "guardian", "gingerbread", "hallowen"};
+   private static final int FRAME_COUNT = 8;
+   private static final long FRAME_MS = 125L;
+
    private static final List<CustomItemModel> TALISMANS = List.of(
       new CustomItemModel(
          Identifier.fromNamespaceAndPath("aspectdlc", "tal_karatel0"),
@@ -119,6 +125,9 @@ public class TalismanIndication extends Module {
    public final ModeSetting indication = new ModeSetting("Выбор индикации", "Красивый", "Красивый", "Простая")
       .visibleWhen(this.talismanIndication::getValue)
       .build();
+   public final ModeSetting pack = new ModeSetting("Пак индикации", "Стандартная", "Стандартная", "Тыквенная луна", "Разлом", "Призрачный страж", "Пряничный шарм", "Ночь ведьм")
+      .visibleWhen(this.talismanIndication::getValue)
+      .build();
    public final BooleanSetting crusherArmorIndication = new BooleanSetting("Индикация брони круша", true).build();
    public final BooleanSetting thornsArmorIndication = new BooleanSetting("Индикация шипов", true).build();
 
@@ -150,11 +159,26 @@ public class TalismanIndication extends Module {
          if (definition == null) {
             return stack;
          }
+         String packKey = this.getPackKey();
+         if (packKey != null) {
+            int frame = (int) (System.currentTimeMillis() / FRAME_MS % FRAME_COUNT) + 1;
+            return this.withModel(stack, Identifier.fromNamespaceAndPath("aspectdlc", "ind_" + packKey + "_" + frame));
+         }
          Identifier id = definition.getModel("Простая".equals(this.indication.getValue()));
          return this.withModel(stack, id);
       }
 
       return stack;
+   }
+
+   private String getPackKey() {
+      String selected = this.pack.getValue();
+      for (int i = 0; i < PACK_NAMES.length; i++) {
+         if (PACK_NAMES[i].equals(selected)) {
+            return PACK_KEYS[i];
+         }
+      }
+      return null;
    }
 
    private ItemStack getThornsArmorStack(ItemStack stack) {
