@@ -284,7 +284,7 @@ public class TalismanIndication extends Module {
       }
       Registry<Enchantment> registry = MINECRAFT.level.registryAccess().lookupOrThrow(Registries.ENCHANTMENT);
       Holder<Enchantment> protection = registry.getOrThrow(Enchantments.PROTECTION);
-      Holder<Enchantment> mending = registry.getOrThrow(Registries.MENDING);
+      Holder<Enchantment> mending = registry.getOrThrow(Enchantments.MENDING);
       Holder<Enchantment> thorns = registry.getOrThrow(Enchantments.THORNS);
       return EnchantmentHelper.getItemEnchantmentLevel(protection, stack) >= 5
          && EnchantmentHelper.getItemEnchantmentLevel(mending, stack) > 0
