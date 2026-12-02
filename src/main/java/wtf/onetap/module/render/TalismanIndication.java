@@ -18,7 +18,6 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.ItemAttributeModifiers;
 import net.minecraft.world.item.component.ItemAttributeModifiers.Entry;
-import net.minecraft.world.item.component.ItemEnchantments;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import net.minecraft.world.item.enchantment.Enchantments;
@@ -155,7 +154,6 @@ public class TalismanIndication extends Module {
 
       Identifier currentModel = stack.get(DataComponents.ITEM_MODEL);
       if (currentModel != null && "aspectdlc".equals(currentModel.getNamespace())) {
-         // Стак уже был трансформирован в этом проходе рендера — не пересоздаём копию повторно
          return stack;
       }
 
@@ -177,7 +175,7 @@ public class TalismanIndication extends Module {
       );
 
       ItemAttributeModifiers attributes = stack.get(DataComponents.ATTRIBUTE_MODIFIERS);
-      ItemEnchantments enchantments = stack.get(DataComponents.ENCHANTMENTS);
+      Object enchantments = stack.get(DataComponents.ENCHANTMENTS);
       Equippable equippable = stack.get(DataComponents.EQUIPPABLE);
 
       CachedRenderStack cached = this.stackCache.get(stack);
@@ -286,7 +284,7 @@ public class TalismanIndication extends Module {
       }
       Registry<Enchantment> registry = MINECRAFT.level.registryAccess().lookupOrThrow(Registries.ENCHANTMENT);
       Holder<Enchantment> protection = registry.getOrThrow(Enchantments.PROTECTION);
-      Holder<Enchantment> mending = registry.getOrThrow(Enchantments.MENDING);
+      Holder<Enchantment> mending = registry.getOrThrow(Registries.MENDING);
       Holder<Enchantment> thorns = registry.getOrThrow(Enchantments.THORNS);
       return EnchantmentHelper.getItemEnchantmentLevel(protection, stack) >= 5
          && EnchantmentHelper.getItemEnchantmentLevel(mending, stack) > 0
@@ -341,7 +339,7 @@ public class TalismanIndication extends Module {
       int stateHash,
       Identifier baseModel,
       ItemAttributeModifiers attributes,
-      ItemEnchantments enchantments,
+      Object enchantments,
       Equippable equippable,
       ItemStack resultStack
    ) {
@@ -349,7 +347,7 @@ public class TalismanIndication extends Module {
          int currentHash,
          Identifier currentModel,
          ItemAttributeModifiers currentAttributes,
-         ItemEnchantments currentEnchantments,
+         Object currentEnchantments,
          Equippable currentEquippable
       ) {
          return this.stateHash == currentHash
