@@ -27,7 +27,9 @@ import wtf.onetap.combat.AimUtil;
 import wtf.onetap.combat.EntityPrediction;
 import wtf.onetap.combat.ShieldBreaker;
 import wtf.onetap.combat.rotation.KoprotRotation;
+import wtf.onetap.combat.rotation.Rotation;
 import wtf.onetap.combat.rotation.RotationModes;
+import wtf.onetap.combat.rotation.ShardSecretRotation;
 import wtf.onetap.combat.rotation.ShardbetaAuraMode;
 import wtf.onetap.combat.rotation.ShardbetaAuraPipeline;
 import wtf.onetap.combat.rotation.ShardbetaRotation;
@@ -62,9 +64,6 @@ public class KillAura extends Module {
    private static final LatencyStats.StateHolder C0 = LatencyStats.getOrCreate("KillAura target");
    private static final LatencyStats.StateHolder C02 = LatencyStats.getOrCreate("KillAura crit windows");
    private static final LatencyStats.StateHolder C03 = LatencyStats.getOrCreate("KillAura rotation");
-   private static final float SHARD_SECRET_YAW_AMPLITUDE = 40.0F;
-   private static final float SHARD_SECRET_PITCH_AMPLITUDE = 35.0F;
-   private static final int SHARD_SECRET_BRAKE_TICKS = 4;
    public static LivingEntity livingEntity;
    private final ModeSetting rotation = new ModeSetting("Ротация", "Vanilla", buildRotationModes()).build();
    private final ModeSetting spookyProfile = new ModeSetting("SpookyTime профиль", "3 Баланс", "1 Агрессивная", "2 Рывок", "3 Баланс", "4 Тень", "5 Спокойная")
@@ -114,11 +113,7 @@ public class KillAura extends Module {
    private final ShardbetaRotation shardbetaRotation = new ShardbetaRotation();
    private final KoprotRotation.BiomechanicalConfig koprotConfig = new KoprotRotation.BiomechanicalConfig();
    private final KoprotRotation koprotRotation = new KoprotRotation(this.koprotConfig);
-   private boolean shardSecretInitialized;
-   private float shardSecretShakeBlend = 1.0F;
-   private boolean shardSecretPositive = true;
-   private float shardSecretYaw = Float.NaN;
-   private float shardSecretPitch = Float.NaN;
+   private Rotation lastShardSecretRotation;
    private int value;
    private JsonObject jsonObject;
    private boolean flag;
@@ -190,21 +185,11 @@ public class KillAura extends Module {
       return modeName != null && modeName.equalsIgnoreCase("shardsecret");
    }
 
-   private void resetShardSecretRotation() {
-      this.shardSecretInitialized = false;
-      this.shardSecretShakeBlend = 1.0F;
-      this.shardSecretPositive = true;
-      this.shardSecretYaw = Float.NaN;
-      this.shardSecretPitch = Float.NaN;
+   private void resetShardSecret() {
+      ShardSecretRotation.reset();
+      this.lastShardSecretRotation = null;
    }
 
-   private boolean isShardSecretReadyToAttack() {
-      return this.shardSecretInitialized && this.shardSecretShakeBlend == 0.0F;
-   }
-
-   /**
-    * Считает оставшиеся тики до момента удара с учётом кулдауна оружия и окна крита.
-    */
    private int estimateShardSecretTicksToAttack(int cooldownTicksTotal, float attackStrength, boolean onGround, boolean canCritNow) {
       int byTimer = C6_f.m_4_boolean() ? 0 : Math.max(0, cooldownTicksTotal - this.value);
       float requiredStrength = onGround ? 0.92F : 0.9001F;
@@ -224,7 +209,7 @@ public class KillAura extends Module {
          return cooldownTicks;
       }
 
-      int critTicks = SHARD_SECRET_BRAKE_TICKS + 4;
+      int critTicks = 10;
       PlayerUtil sim = PlayerUtil.fromLocalPlayer(PlayerUtil.StateHolder.m_6(MinecraftAccess.MINECRAFT.player.input.keyPresses));
       boolean smart = (Boolean)this.smartCrits.getValue();
       for (int i = 1; i <= 10; i++) {
@@ -240,70 +225,35 @@ public class KillAura extends Module {
       return Math.max(cooldownTicks, critTicks);
    }
 
-   private Rotations applyShardSecretGcd(Rotations targetRot, Rotations currentRot) {
-      double sensitivity = 0.5;
-      if (MinecraftAccess.MINECRAFT.options != null && MinecraftAccess.MINECRAFT.options.sensitivity() != null) {
-         sensitivity = MinecraftAccess.MINECRAFT.options.sensitivity().get();
-      }
-      double f = sensitivity * 0.6 + 0.2;
-      float gcd = (float)(f * f * f * 1.2);
-      if (gcd <= 1.0E-5F) {
-         return new Rotations(targetRot.getFloatValue(), Mth.clamp(targetRot.getFloatValue2(), -89.5F, 89.5F));
-      }
-
-      float deltaYaw = Mth.wrapDegrees(targetRot.getFloatValue() - currentRot.getFloatValue());
-      float deltaPitch = targetRot.getFloatValue2() - currentRot.getFloatValue2();
-      float quantizedYaw = currentRot.getFloatValue() + Math.round(deltaYaw / gcd) * gcd;
-      float quantizedPitch = Mth.clamp(currentRot.getFloatValue2() + Math.round(deltaPitch / gcd) * gcd, -89.5F, 89.5F);
-      return new Rotations(quantizedYaw, quantizedPitch);
-   }
-
-   private Rotations updateShardSecretRotation(AABB targetBox, int ticksToAttack, boolean inAttackRange) {
+   private void updateShardSecret(AABB targetBox, int ticksToAttack, boolean inAttackRange) {
       Vec3 eyePos = MinecraftAccess.MINECRAFT.player.getEyePosition();
-      AABB innerBox = targetBox.getXsize() > 0.2 && targetBox.getYsize() > 0.2 ? targetBox.deflate(0.06) : targetBox;
-      Vec3 aimPoint = innerBox.contains(eyePos) ? innerBox.getCenter() : AimUtil.closestPoint(eyePos, innerBox);
-      Rotations target = Onetap.ROTATION_MODES.getRotationTo(aimPoint);
+      AABB aimBox = targetBox.getXsize() > 0.2 && targetBox.getYsize() > 0.2 ? targetBox.deflate(0.05) : targetBox;
+      Vec3 aimPoint = aimBox.contains(eyePos) ? aimBox.getCenter() : AimUtil.closestPoint(eyePos, aimBox);
+      Rotations targetRotUtil = Onetap.ROTATION_MODES.getRotationTo(aimPoint);
 
-      Rotations current;
-      if (!Float.isNaN(this.shardSecretYaw) && !Float.isNaN(this.shardSecretPitch)) {
-         current = new Rotations(this.shardSecretYaw, this.shardSecretPitch);
+      Rotation currentRot;
+      if (this.lastShardSecretRotation != null) {
+         currentRot = this.lastShardSecretRotation;
       } else if (Onetap.ROTATION_MODES != null && Onetap.ROTATION_MODES.isFlag() && Onetap.ROTATION_MODES.toRotations() != null) {
-         current = Onetap.ROTATION_MODES.toRotations();
+         Rotations serverRot = Onetap.ROTATION_MODES.toRotations();
+         currentRot = new Rotation(serverRot.getFloatValue(), serverRot.getFloatValue2());
       } else {
-         current = new Rotations(MinecraftAccess.MINECRAFT.player.getYRot(), MinecraftAccess.MINECRAFT.player.getXRot());
+         currentRot = new Rotation(MinecraftAccess.MINECRAFT.player.getYRot(), MinecraftAccess.MINECRAFT.player.getXRot());
       }
 
-      if (target == null) {
-         this.resetShardSecretRotation();
-         return current;
+      if (targetRotUtil == null) {
+         this.resetShardSecret();
+         return;
       }
 
-      this.shardSecretInitialized = true;
-      int remaining = Math.max(0, ticksToAttack);
-      boolean prepareAttack = inAttackRange && remaining <= SHARD_SECRET_BRAKE_TICKS;
-      this.shardSecretShakeBlend = Mth.clamp(
-         this.shardSecretShakeBlend + (prepareAttack ? -1.0F : 1.0F) / SHARD_SECRET_BRAKE_TICKS,
-         0.0F,
-         1.0F
+      Rotation targetRot = new Rotation(targetRotUtil.getFloatValue(), targetRotUtil.getFloatValue2());
+      Rotation nextRot = ShardSecretRotation.calculateRotation(currentRot, targetRot, ticksToAttack, inAttackRange);
+      this.lastShardSecretRotation = nextRot;
+      Onetap.ROTATION_MODES.rotateWithSensitivity(
+         new Rotations(nextRot.yaw(), nextRot.pitch()),
+         this.shouldUseClientLook(),
+         10
       );
-      if (prepareAttack) {
-         this.shardSecretShakeBlend = Math.min(this.shardSecretShakeBlend, remaining / (float)SHARD_SECRET_BRAKE_TICKS);
-      }
-
-      float amplitude = this.shardSecretShakeBlend * this.shardSecretShakeBlend * (3.0F - 2.0F * this.shardSecretShakeBlend);
-      float direction = this.shardSecretPositive ? 1.0F : -1.0F;
-      this.shardSecretPositive = !this.shardSecretPositive;
-
-      Rotations shaken = new Rotations(
-         target.getFloatValue() + direction * SHARD_SECRET_YAW_AMPLITUDE * amplitude,
-         Mth.clamp(target.getFloatValue2() + direction * SHARD_SECRET_PITCH_AMPLITUDE * amplitude, -89.5F, 89.5F)
-      );
-      Rotations result = this.applyShardSecretGcd(shaken, current);
-      float finalYaw = result.getFloatValue();
-      float finalPitch = Mth.clamp(result.getFloatValue2(), -89.5F, 89.5F);
-      this.shardSecretYaw = finalYaw;
-      this.shardSecretPitch = finalPitch;
-      return new Rotations(finalYaw, finalPitch);
    }
 
    private void syncKoprotProfile() {
@@ -417,11 +367,11 @@ public class KillAura extends Module {
          this.handleChorus();
          if (this.flag3 || this.isOtherAuraBusy()) {
             CombatPlanner.COMBAT_PLANNER.setPlan(null);
-            this.resetShardSecretRotation();
+            this.resetShardSecret();
             this.koprotRotation.reset();
             this.releaseKoprotRotation(true);
          } else if (this.livingEntity2 == null) {
-            this.resetShardSecretRotation();
+            this.resetShardSecret();
             this.shardbetaRotation.reset();
             String effectiveNoTargetMode = flag13 && this.getElytraResolver() != null ? "Vanilla" : text;
             if (this.isKoprotMode(effectiveNoTargetMode) && this.koprotRotation.isEngagedOrDisengaging()) {
@@ -521,11 +471,10 @@ public class KillAura extends Module {
                   this.shardbetaRotation.reset();
                   ShardbetaRotationStorage.clear();
                   int ticksToAttack = this.estimateShardSecretTicksToAttack(value12, floatValue5, flag19, flag20);
-                  Rotations secretRot = this.updateShardSecretRotation(aABB2, ticksToAttack, flag18);
-                  Onetap.ROTATION_MODES.rotateWithSensitivity(secretRot, this.shouldUseClientLook(), 10);
+                  this.updateShardSecret(aABB2, ticksToAttack, flag18);
                } else if (this.isKoprotMode(text2)) {
                   koprotActive = true;
-                  this.resetShardSecretRotation();
+                  this.resetShardSecret();
                   this.syncKoprotProfile();
                   this.syncKoprotBaseFromServer();
                   this.shardbetaRotation.reset();
@@ -540,7 +489,7 @@ public class KillAura extends Module {
                   this.koprotRotation.update(this.livingEntity2, (double)floatValue4, this.koprotConfig);
                   this.applyKoprotAngles(this.koprotRotation.getYaw(), this.koprotRotation.getPitch());
                } else if (RotationModes.isShardMode(text2)) {
-                  this.resetShardSecretRotation();
+                  this.resetShardSecret();
                   this.koprotRotation.reset();
                   ShardbetaAuraMode shardMode = RotationModes.parseShardMode(text2);
                   ShardbetaAuraPipeline.setMode(shardMode);
@@ -555,7 +504,7 @@ public class KillAura extends Module {
                   ShardbetaRotationStorage.begin(sbRot.yaw(), sbRot.pitch());
                   Onetap.ROTATION_MODES.rotateWithSensitivity(new Rotations(sbRot.yaw(), sbRot.pitch()), this.shouldUseClientLook(), 10);
                } else {
-                  this.resetShardSecretRotation();
+                  this.resetShardSecret();
                   this.koprotRotation.reset();
                   this.shardbetaRotation.reset();
                   ShardbetaRotationStorage.clear();
@@ -563,7 +512,7 @@ public class KillAura extends Module {
                }
                C03.recordSince(longValue4);
             } else {
-               this.resetShardSecretRotation();
+               this.resetShardSecret();
                this.koprotRotation.reset();
                this.shardbetaRotation.reset();
                this.releaseKoprotRotation(true);
@@ -624,7 +573,7 @@ public class KillAura extends Module {
                               }
                            }
 
-                           if (shardSecretActive && !flag25 && !this.isShardSecretReadyToAttack()) {
+                           if (shardSecretActive && !ShardSecretRotation.isReadyToAttack()) {
                               return;
                            }
 
@@ -1510,7 +1459,7 @@ public class KillAura extends Module {
       this.value8 = -1;
       this.flag6 = false;
       this.lastLegitMoveAngle = Float.NaN;
-      this.resetShardSecretRotation();
+      this.resetShardSecret();
       this.koprotRotation.reset();
       this.shardbetaRotation.reset();
       ShardbetaRotationStorage.clear();
@@ -1524,7 +1473,7 @@ public class KillAura extends Module {
       this.value8 = -1;
       this.flag6 = false;
       this.lastLegitMoveAngle = Float.NaN;
-      this.resetShardSecretRotation();
+      this.resetShardSecret();
       this.koprotRotation.reset();
       this.shardbetaRotation.reset();
       ShardbetaRotationStorage.clear();
