@@ -1,7 +1,11 @@
 package wtf.onetap.module.render;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.WeakHashMap;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
 import net.minecraft.core.component.DataComponents;
@@ -14,6 +18,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.ItemAttributeModifiers;
 import net.minecraft.world.item.component.ItemAttributeModifiers.Entry;
+import net.minecraft.world.item.component.ItemEnchantments;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import net.minecraft.world.item.enchantment.Enchantments;
@@ -25,6 +30,7 @@ import wtf.onetap.module.Module;
 import wtf.onetap.render.CustomItemModel;
 import wtf.onetap.render.ModelModifierEntry;
 import wtf.onetap.setting.BooleanSetting;
+import wtf.onetap.setting.FloatSetting;
 import wtf.onetap.setting.ModeSetting;
 
 @ModuleInformation(
@@ -39,11 +45,9 @@ public class TalismanIndication extends Module {
    private static final Identifier CRUSHER_BOOTS_MODEL = Identifier.fromNamespaceAndPath("aspectdlc", "crusher_boots");
    private static final Identifier THORNS_ARMOR_MODEL = Identifier.fromNamespaceAndPath("aspectdlc", "thorns_armor");
 
-   /** Animated totem packs (name shown in the menu, resource key under assets/onetap/items/ind_<key>_<frame>.json). */
    private static final String[] PACK_NAMES = {"Тыквенная луна", "Разлом", "Призрачный страж", "Пряничный шарм", "Ночь ведьм"};
    private static final String[] PACK_KEYS = {"pumpkin", "rift", "guardian", "gingerbread", "hallowen"};
    private static final int FRAME_COUNT = 8;
-   private static final long FRAME_MS = 125L;
 
    private static final List<CustomItemModel> TALISMANS = List.of(
       new CustomItemModel(
@@ -123,13 +127,18 @@ public class TalismanIndication extends Module {
    public final ModeSetting mode = new ModeSetting("Мод", "SpookyTime", "SpookyTime", "ArtyGrief").build();
    public final BooleanSetting talismanIndication = new BooleanSetting("Индикация талисманов", true).build();
    public final ModeSetting indication = new ModeSetting("Выбор индикации", "Красивый", "Красивый", "Простая")
-      .visibleWhen(this.talismanIndication::getValue)
+      .visibleWhen(() -> this.talismanIndication.getValue() && "Стандартная".equals(this.pack.getValue()))
       .build();
    public final ModeSetting pack = new ModeSetting("Пак индикации", "Стандартная", "Стандартная", "Тыквенная луна", "Разлом", "Призрачный страж", "Пряничный шарм", "Ночь ведьм")
       .visibleWhen(this.talismanIndication::getValue)
       .build();
+   public final FloatSetting packSpeedMs = new FloatSetting("Скорость пака (мс)", 250.0F, 50.0F, 1000.0F, 25.0F)
+      .visibleWhen(() -> this.talismanIndication.getValue() && !"Стандартная".equals(this.pack.getValue()))
+      .build();
    public final BooleanSetting crusherArmorIndication = new BooleanSetting("Индикация брони круша", true).build();
    public final BooleanSetting thornsArmorIndication = new BooleanSetting("Индикация шипов", true).build();
+
+   private final Map<ItemStack, CachedRenderStack> stackCache = Collections.synchronizedMap(new WeakHashMap<>());
 
    public static ItemStack transformStack(ItemStack stack) {
       if (Onetap.MODULE_MANAGER == null || stack == null || stack.isEmpty()) {
@@ -140,35 +149,82 @@ public class TalismanIndication extends Module {
    }
 
    public ItemStack getRenderStack(ItemStack stack) {
-      if (!this.isEnabled() || stack.isEmpty()) {
+      if (!this.isEnabled() || stack == null || stack.isEmpty()) {
          return stack;
       }
 
-      ItemStack thornsStack = this.getThornsArmorStack(stack);
-      if (thornsStack != stack) {
-         return thornsStack;
+      Identifier currentModel = stack.get(DataComponents.ITEM_MODEL);
+      if (currentModel != null && "aspectdlc".equals(currentModel.getNamespace())) {
+         // Стак уже был трансформирован в этом проходе рендера — не пересоздаём копию повторно
+         return stack;
       }
 
-      ItemStack crusherStack = this.getCrusherArmorStack(stack);
-      if (crusherStack != stack) {
-         return crusherStack;
+      String packKey = this.getPackKey();
+      int animFrame = 0;
+      if (packKey != null && this.talismanIndication.getValue() && stack.is(Items.TOTEM_OF_UNDYING)) {
+         long frameMs = Math.max(50L, ((Float) this.packSpeedMs.getValue()).longValue());
+         animFrame = (int) (System.currentTimeMillis() / frameMs % FRAME_COUNT) + 1;
+      }
+
+      int stateHash = Objects.hash(
+         this.mode.getValue(),
+         this.talismanIndication.getValue(),
+         this.indication.getValue(),
+         packKey,
+         animFrame,
+         this.crusherArmorIndication.getValue(),
+         this.thornsArmorIndication.getValue()
+      );
+
+      ItemAttributeModifiers attributes = stack.get(DataComponents.ATTRIBUTE_MODIFIERS);
+      ItemEnchantments enchantments = stack.get(DataComponents.ENCHANTMENTS);
+      Equippable equippable = stack.get(DataComponents.EQUIPPABLE);
+
+      CachedRenderStack cached = this.stackCache.get(stack);
+      if (cached != null && cached.matches(stateHash, currentModel, attributes, enchantments, equippable)) {
+         return cached.resultStack;
+      }
+
+      Identifier targetModel = this.resolveTargetModel(stack, packKey, animFrame);
+      ItemStack result = targetModel == null ? stack : this.createCopyWithModel(stack, targetModel);
+      this.stackCache.put(stack, new CachedRenderStack(stateHash, currentModel, attributes, enchantments, equippable, result));
+      return result;
+   }
+
+   private Identifier resolveTargetModel(ItemStack stack, String packKey, int animFrame) {
+      if (this.thornsArmorIndication.getValue() && this.isThornsArmor(stack)) {
+         return THORNS_ARMOR_MODEL;
+      }
+
+      if (this.crusherArmorIndication.getValue() && this.isCrusherArmor(stack)) {
+         Identifier crusherId = this.getCrusherArmorModel(stack);
+         if (crusherId != null) {
+            return crusherId;
+         }
       }
 
       if (this.talismanIndication.getValue() && stack.is(Items.TOTEM_OF_UNDYING)) {
          CustomItemModel definition = this.getDefinition(stack);
          if (definition == null) {
-            return stack;
+            return null;
          }
-         String packKey = this.getPackKey();
          if (packKey != null) {
-            int frame = (int) (System.currentTimeMillis() / FRAME_MS % FRAME_COUNT) + 1;
-            return this.withModel(stack, Identifier.fromNamespaceAndPath("aspectdlc", "ind_" + packKey + "_" + frame));
+            return Identifier.fromNamespaceAndPath("aspectdlc", "ind_" + packKey + "_" + animFrame);
          }
-         Identifier id = definition.getModel("Простая".equals(this.indication.getValue()));
-         return this.withModel(stack, id);
+         return definition.getModel("Простая".equals(this.indication.getValue()));
       }
 
-      return stack;
+      return null;
+   }
+
+   private ItemStack createCopyWithModel(ItemStack stack, Identifier modelId) {
+      Identifier current = stack.get(DataComponents.ITEM_MODEL);
+      if (modelId.equals(current)) {
+         return stack;
+      }
+      ItemStack copy = stack.copy();
+      copy.set(DataComponents.ITEM_MODEL, modelId);
+      return copy;
    }
 
    private String getPackKey() {
@@ -179,30 +235,6 @@ public class TalismanIndication extends Module {
          }
       }
       return null;
-   }
-
-   private ItemStack getThornsArmorStack(ItemStack stack) {
-      return this.thornsArmorIndication.getValue() && this.isThornsArmor(stack)
-         ? this.withModel(stack, THORNS_ARMOR_MODEL)
-         : stack;
-   }
-
-   private ItemStack getCrusherArmorStack(ItemStack stack) {
-      if (this.crusherArmorIndication.getValue() && this.isCrusherArmor(stack)) {
-         Identifier id = this.getCrusherArmorModel(stack);
-         return id == null ? stack : this.withModel(stack, id);
-      }
-      return stack;
-   }
-
-   private ItemStack withModel(ItemStack stack, Identifier modelId) {
-      Identifier current = stack.get(DataComponents.ITEM_MODEL);
-      if (modelId.equals(current)) {
-         return stack;
-      }
-      ItemStack copy = stack.copy();
-      copy.set(DataComponents.ITEM_MODEL, modelId);
-      return copy;
    }
 
    private Identifier getCrusherArmorModel(ItemStack stack) {
@@ -220,10 +252,18 @@ public class TalismanIndication extends Module {
    }
 
    private CustomItemModel getDefinition(ItemStack stack) {
-      List<ModelModifierEntry> attributes = this.getOffhandAttributes(stack);
+      List<ModelModifierEntry> offhandAttributes = this.getSlotAttributes(stack, EquipmentSlot.OFFHAND);
       for (CustomItemModel item : TALISMANS) {
-         if (item.matches(attributes)) {
+         if (item.matches(offhandAttributes)) {
             return item;
+         }
+      }
+      List<ModelModifierEntry> mainhandAttributes = this.getSlotAttributes(stack, EquipmentSlot.MAINHAND);
+      if (!mainhandAttributes.isEmpty()) {
+         for (CustomItemModel item : TALISMANS) {
+            if (item.matches(mainhandAttributes)) {
+               return item;
+            }
          }
       }
       return null;
@@ -260,14 +300,14 @@ public class TalismanIndication extends Module {
          || stack.is(Items.NETHERITE_BOOTS);
    }
 
-   private List<ModelModifierEntry> getOffhandAttributes(ItemStack stack) {
+   private List<ModelModifierEntry> getSlotAttributes(ItemStack stack, EquipmentSlot slot) {
       ItemAttributeModifiers modifiers = stack.get(DataComponents.ATTRIBUTE_MODIFIERS);
       if (modifiers == null) {
          return List.of();
       }
       List<ModelModifierEntry> list = new ArrayList<>();
       for (Entry entry : modifiers.modifiers()) {
-         if (entry.slot().test(EquipmentSlot.OFFHAND)) {
+         if (entry.slot().test(slot)) {
             list.add(new ModelModifierEntry(
                entry.attribute(),
                this.normalizeOperation(entry),
@@ -285,5 +325,38 @@ public class TalismanIndication extends Module {
          return Operation.ADD_MULTIPLIED_BASE;
       }
       return entry.modifier().operation();
+   }
+
+   @Override
+   public void onEnable() {
+      this.stackCache.clear();
+   }
+
+   @Override
+   public void onDisable() {
+      this.stackCache.clear();
+   }
+
+   private record CachedRenderStack(
+      int stateHash,
+      Identifier baseModel,
+      ItemAttributeModifiers attributes,
+      ItemEnchantments enchantments,
+      Equippable equippable,
+      ItemStack resultStack
+   ) {
+      boolean matches(
+         int currentHash,
+         Identifier currentModel,
+         ItemAttributeModifiers currentAttributes,
+         ItemEnchantments currentEnchantments,
+         Equippable currentEquippable
+      ) {
+         return this.stateHash == currentHash
+            && Objects.equals(this.baseModel, currentModel)
+            && Objects.equals(this.attributes, currentAttributes)
+            && Objects.equals(this.enchantments, currentEnchantments)
+            && Objects.equals(this.equippable, currentEquippable);
+      }
    }
 }
