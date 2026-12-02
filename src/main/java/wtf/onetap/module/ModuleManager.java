@@ -173,6 +173,7 @@ import wtf.onetap.module.render.Zoom;
 import wtf.onetap.module.render.pet.Claude;
 import wtf.onetap.module.render.TalismanIndication;
 import wtf.onetap.module.render.CelestialHud;
+import wtf.onetap.module.render.WexsideHud;
 
 
    
@@ -393,7 +394,8 @@ public class ModuleManager {
          new TriggerBot(),
          new AntiTotemExploit(),
          new TalismanIndication(),
-         new CelestialHud()
+         new CelestialHud(),
+         new WexsideHud()
          
       );
    }
