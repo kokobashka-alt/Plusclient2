@@ -397,7 +397,7 @@ public class ModuleManager {
          new TalismanIndication(),
          new CelestialHud(),
          new WexsideHud(),
-         new DebudaHud
+         new DebudaHud()
          
       );
    }
