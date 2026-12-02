@@ -1,11 +1,12 @@
 package wtf.onetap.module.render;
 
 import com.mojang.blaze3d.platform.InputConstants;
-import com.mojang.blaze3d.vertex.PoseStack;
-import com.mojang.blaze3d.vertex.VertexConsumer;
 import java.awt.Color;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -22,15 +23,12 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
-import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.ChatScreen;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.client.player.AbstractClientPlayer;
-import net.minecraft.client.renderer.RenderType;
-import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
-import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
@@ -45,9 +43,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.alchemy.PotionContents;
 import net.minecraft.world.item.alchemy.Potions;
-import org.joml.Matrix4f;
 import org.lwjgl.glfw.GLFW;
-import wtf.onetap.event.EventTarget;
 import wtf.onetap.event.Render2DEvent;
 import wtf.onetap.module.Category;
 import wtf.onetap.module.Module;
@@ -55,7 +51,7 @@ import wtf.onetap.setting.BooleanSetting;
 import wtf.onetap.setting.ColorSetting;
 
 /**
- * DebudaHud — ported to Mojang mappings (MC 1.21.5+) for Moonward / wtf.onetap.
+ * DebudaHud — compatible with Minecraft 1.21.9–1.21.11+ Mojang mappings & wtf.onetap.
  * Includes Watermark, TargetHud (with absorption & damage physics particles),
  * TargetCooldowns, Potions, HotKeys, Cooldowns, Armor, Coords, BPS,
  * stacked Notifications, and interactive ChatScreen drag-and-drop with snapping.
@@ -105,6 +101,7 @@ public class DebudaHud extends Module {
     private int dragOffsetX = 0;
     private int dragOffsetY = 0;
     private boolean wasMouseDown = false;
+    private long lastRenderNanos = 0L;
 
     // Notifications queue
     private static final List<ToastNotification> ACTIVE_NOTIFICATIONS = new CopyOnWriteArrayList<>();
@@ -117,8 +114,10 @@ public class DebudaHud extends Module {
     private final Map<UUID, Integer> lastOffhandTotems = new HashMap<>();
     private final Map<UUID, Integer> lastMainhandTotems = new HashMap<>();
 
-    // Cached reflection handles for module manager & KillAura target
+    // Cached reflection handles for Minecraft 1.21.9+ & wtf.onetap
     private boolean reflectionInitialized = false;
+    private Object eventBusInstance = null;
+    private Object functionalListenerProxy = null;
     private Object moduleManagerInstance = null;
     private Method getModulesMethod = null;
     private Method isEnabledMethod = null;
@@ -130,6 +129,13 @@ public class DebudaHud extends Module {
     private Object killAuraModule = null;
     private Method killAuraGetTargetMethod = null;
     private Field killAuraTargetField = null;
+
+    private static Method mcGetScreenMethod = null;
+    private static Field mcScreenField = null;
+    private static boolean mcScreenResolved = false;
+    private static Method windowHandleMethod = null;
+    private static Field windowHandleField = null;
+    private static boolean windowHandleResolved = false;
 
     public DebudaHud() {
         super("DebudaHud", "Debuda tactical HUD overlay", Category.RENDER);
@@ -148,6 +154,19 @@ public class DebudaHud extends Module {
         widgets.add(potionsWidget);
         widgets.add(cooldownsWidget);
         widgets.add(notificationsWidget);
+    }
+
+    @Override
+    public void onEnable() {
+        super.onEnable();
+        initReflectionIfNeeded();
+        toggleEventBusRegistration(true);
+    }
+
+    @Override
+    public void onDisable() {
+        toggleEventBusRegistration(false);
+        super.onDisable();
     }
 
     private void registerSettingsSafe(Object... settings) {
@@ -191,17 +210,23 @@ public class DebudaHud extends Module {
         }
     }
 
-    @EventTarget
     public void onRender2D(Render2DEvent event) {
         if (event == null) return;
-        GuiGraphics graphics = extractGuiGraphics(event);
+        long now = System.nanoTime();
+        if (now - lastRenderNanos < 400_000L) return;
+        lastRenderNanos = now;
+
+        Object rawGraphics = extractGraphicsObject(event);
         float tickDelta = extractTickDelta(event);
-        if (graphics != null) {
-            render(graphics, tickDelta);
+        if (rawGraphics != null) {
+            GuiContext ctx = GuiContext.wrap(rawGraphics);
+            if (ctx != null) {
+                render(ctx, tickDelta);
+            }
         }
     }
 
-    public void render(GuiGraphics graphics, float tickDelta) {
+    public void render(GuiContext graphics, float tickDelta) {
         if (MC.player == null || MC.level == null || graphics == null) return;
         if (MC.getDebugOverlay().showDebugScreen()) return;
 
@@ -210,7 +235,7 @@ public class DebudaHud extends Module {
         updateTargetConsumableTracker();
         cleanupExpiredNotifications();
 
-        boolean inChat = MC.screen instanceof ChatScreen;
+        boolean inChat = isChatScreenOpen();
         handleDragging(inChat);
 
         for (HudWidget widget : widgets) {
@@ -220,7 +245,6 @@ public class DebudaHud extends Module {
                 if (inChat && draggingWidget == widget) {
                     drawRoundedOutline(
                             graphics,
-                            graphics.pose().last().pose(),
                             widget.x - 1.0f, widget.y - 1.0f,
                             widget.width + 2.0f, widget.height + 2.0f,
                             3.0f, 0.75f, getAccentColor()
@@ -230,6 +254,68 @@ public class DebudaHud extends Module {
         }
     }
 
+    private boolean isChatScreenOpen() {
+        if (!mcScreenResolved) {
+            mcScreenResolved = true;
+            for (Method m : Minecraft.class.getMethods()) {
+                if (m.getParameterCount() == 0 && Screen.class.isAssignableFrom(m.getReturnType())) {
+                    mcGetScreenMethod = m;
+                    break;
+                }
+            }
+            if (mcGetScreenMethod == null) {
+                for (Field f : Minecraft.class.getDeclaredFields()) {
+                    if (Screen.class.isAssignableFrom(f.getType())) {
+                        f.setAccessible(true);
+                        mcScreenField = f;
+                        break;
+                    }
+                }
+            }
+        }
+        try {
+            Object screenObj = mcGetScreenMethod != null
+                    ? mcGetScreenMethod.invoke(MC)
+                    : (mcScreenField != null ? mcScreenField.get(MC) : null);
+            return screenObj instanceof ChatScreen;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private long getGlfwWindowHandle() {
+        Object win = MC.getWindow();
+        if (win == null) return 0L;
+        if (!windowHandleResolved) {
+            windowHandleResolved = true;
+            for (String name : new String[]{"handle", "getWindow"}) {
+                try {
+                    Method m = win.getClass().getMethod(name);
+                    if (m.getReturnType() == long.class) {
+                        windowHandleMethod = m;
+                        break;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (windowHandleMethod == null) {
+                for (Field f : win.getClass().getDeclaredFields()) {
+                    if (f.getType() == long.class) {
+                        f.setAccessible(true);
+                        windowHandleField = f;
+                        break;
+                    }
+                }
+            }
+        }
+        try {
+            if (windowHandleMethod != null) return (long) windowHandleMethod.invoke(win);
+            if (windowHandleField != null) return windowHandleField.getLong(win);
+        } catch (Throwable ignored) {
+        }
+        return 0L;
+    }
+
     private void handleDragging(boolean inChat) {
         if (!inChat) {
             draggingWidget = null;
@@ -237,7 +323,9 @@ public class DebudaHud extends Module {
             return;
         }
 
-        long window = MC.getWindow().getWindow();
+        long window = getGlfwWindowHandle();
+        if (window == 0L) return;
+
         boolean mouseDown = GLFW.glfwGetMouseButton(window, GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS;
         double scale = MC.getWindow().getGuiScale();
         double mouseX = MC.mouseHandler.xpos() / scale;
@@ -361,7 +449,7 @@ public class DebudaHud extends Module {
     // Debuda Tactical Panel Renderer
     // =========================================================================
 
-    private void drawTacticalPanel(GuiGraphics graphics, Matrix4f matrix, float x, float y, float w, float h,
+    private void drawTacticalPanel(GuiContext graphics, float x, float y, float w, float h,
                                    float radius, float borderWidth, int rimColor, int bgColor,
                                    float glowRadius, int glowColor, float alphaScale) {
         if (alphaScale <= 0.01f) return;
@@ -374,21 +462,21 @@ public class DebudaHud extends Module {
                 float expand = glowRadius * 0.45f * frac;
                 float stepAlpha = (1.0f - frac * 0.72f) * 0.24f * alphaScale;
                 int gCol = multiplyAlpha(glowColor, stepAlpha);
-                drawRoundedRect(graphics, matrix, x - expand, y - expand, w + expand * 2.0f, h + expand * 2.0f,
+                drawRoundedRect(graphics, x - expand, y - expand, w + expand * 2.0f, h + expand * 2.0f,
                         radius + expand * 0.6f, gCol);
             }
         }
 
         // Main dark obsidian fill
-        drawRoundedRect(graphics, matrix, x, y, w, h, radius, multiplyAlpha(bgColor, alphaScale));
+        drawRoundedRect(graphics, x, y, w, h, radius, multiplyAlpha(bgColor, alphaScale));
 
         // Subtle inner top highlight for Debuda tactical glass feel
-        drawRoundedRect(graphics, matrix, x + 0.5f, y + 0.5f, w - 1.0f, Math.min(h - 1.0f, 1.0f),
+        drawRoundedRect(graphics, x + 0.5f, y + 0.5f, w - 1.0f, Math.min(h - 1.0f, 1.0f),
                 Math.max(0.5f, radius - 0.5f), multiplyAlpha(0x10FFFFFF, alphaScale));
 
         // 0.5px Rim border
         if (borderWidth > 0.0f && ((rimColor >>> 24) & 0xFF) > 0) {
-            drawRoundedOutline(graphics, matrix, x, y, w, h, radius, borderWidth, multiplyAlpha(rimColor, alphaScale));
+            drawRoundedOutline(graphics, x, y, w, h, radius, borderWidth, multiplyAlpha(rimColor, alphaScale));
         }
     }
 
@@ -416,7 +504,7 @@ public class DebudaHud extends Module {
         void update(float tickDelta) {
         }
 
-        abstract void render(GuiGraphics graphics, float tickDelta, boolean inChat);
+        abstract void render(GuiContext graphics, float tickDelta, boolean inChat);
 
         boolean isHovered(double mouseX, double mouseY) {
             return mouseX >= x && mouseX <= x + width && mouseY >= y && mouseY <= y + height;
@@ -445,9 +533,7 @@ public class DebudaHud extends Module {
         }
 
         @Override
-        void render(GuiGraphics graphics, float tickDelta, boolean inChat) {
-            PoseStack poseStack = graphics.pose();
-            Matrix4f matrix = poseStack.last().pose();
+        void render(GuiContext graphics, float tickDelta, boolean inChat) {
             Font font = MC.font;
             float textScale = 0.78f;
 
@@ -493,11 +579,11 @@ public class DebudaHud extends Module {
             this.height = 16;
             this.width = (int) Math.ceil(leftPad + brandW + gapBeforeDiv + 1.0f + gapAfterDiv + fpsTotalW + gapFpsPing + pingTotalW + rightPad);
 
-            drawTacticalPanel(graphics, matrix, x, y, width, height, 2.5f, 0.5f,
+            drawTacticalPanel(graphics, x, y, width, height, 2.5f, 0.5f,
                     HUD_RIM, HUD_BG, 8.0f, getAccentGlowColor(), 1.0f);
 
             // Debuda diamond logo on left
-            drawDebudaLogoIcon(graphics, matrix, x + 8.5f, y + height / 2.0f, 4.2f, getAccentColor());
+            drawDebudaLogoIcon(graphics, x + 8.5f, y + height / 2.0f, 4.2f, getAccentColor());
 
             // "De" (white) + "buda" (accent)
             float textY = y + (height - font.lineHeight * 0.86f) / 2.0f + 0.5f;
@@ -507,7 +593,7 @@ public class DebudaHud extends Module {
 
             // Vertical 1px divider
             float divX = brandX + brandW + gapBeforeDiv;
-            drawRect(graphics, matrix, divX, y + (height - 8.0f) / 2.0f, 1.0f, 8.0f, HUD_RIM);
+            drawRect(graphics, divX, y + (height - 8.0f) / 2.0f, 1.0f, 8.0f, HUD_RIM);
 
             // Animated FPS counter
             float infoY = y + (height - font.lineHeight * textScale) / 2.0f + 0.5f;
@@ -606,7 +692,7 @@ public class DebudaHud extends Module {
         }
 
         @Override
-        void render(GuiGraphics graphics, float tickDelta, boolean inChat) {
+        void render(GuiContext graphics, float tickDelta, boolean inChat) {
             long now = System.currentTimeMillis();
             float dtMs = lastFrameMs == 0L ? 16.0f : Math.min(100.0f, now - lastFrameMs);
             lastFrameMs = now;
@@ -636,20 +722,17 @@ public class DebudaHud extends Module {
             this.width = CARD_W;
             this.height = CARD_H;
 
-            PoseStack poseStack = graphics.pose();
             float scale = 0.88f + 0.12f * openAnim;
             float cx = x + width / 2.0f;
             float cy = y + height / 2.0f;
 
-            poseStack.pushPose();
-            poseStack.translate(cx, cy, 0.0f);
-            poseStack.scale(scale, scale, 1.0f);
-            poseStack.translate(-cx, -cy, 0.0f);
-
-            Matrix4f matrix = poseStack.last().pose();
+            graphics.pushMatrix();
+            graphics.translate(cx, cy);
+            graphics.scale(scale, scale);
+            graphics.translate(-cx, -cy);
 
             // Background card
-            drawTacticalPanel(graphics, matrix, x, y, width, height, 2.5f, 0.5f,
+            drawTacticalPanel(graphics, x, y, width, height, 2.5f, 0.5f,
                     HUD_RIM, HUD_BG, 5.5f, getAccentGlowColor(), openAnim);
 
             int pad = 6;
@@ -663,7 +746,7 @@ public class DebudaHud extends Module {
             float barH = 4.6f;
 
             // Player face avatar (with hat layer & red hurtTime tint)
-            drawTargetAvatar(graphics, matrix, displayEntity, avatarX, avatarY, avatarSize, openAnim);
+            drawTargetAvatar(graphics, displayEntity, avatarX, avatarY, avatarSize, openAnim);
 
             // Equipped items strip on top-right
             List<ItemStack> equipped = getEquippedItems(displayEntity);
@@ -695,7 +778,7 @@ public class DebudaHud extends Module {
             float hpTextW = font.width(hpText) * 0.76f;
 
             float pulseX = contentX + hpTextW + 3.0f;
-            drawPulseHeartIcon(graphics, matrix, pulseX + 3.0f, hpTextY + 3.2f, 3.0f, multiplyAlpha(accent, openAnim));
+            drawPulseHeartIcon(graphics, pulseX + 3.0f, hpTextY + 3.2f, 3.0f, multiplyAlpha(accent, openAnim));
 
             if (MC.player != null && currentTarget != null && displayEntity == currentTarget
                     && displayEntity instanceof Player && displayEntity != MC.player) {
@@ -711,12 +794,12 @@ public class DebudaHud extends Module {
                 int itemX = equipStartX;
                 int itemY = y + 6;
                 for (ItemStack stack : equipped) {
-                    poseStack.pushPose();
-                    poseStack.translate(itemX, itemY, 200.0f);
-                    poseStack.scale(0.55f, 0.55f, 1.0f);
+                    graphics.pushMatrix();
+                    graphics.translate(itemX, itemY);
+                    graphics.scale(0.55f, 0.55f);
                     graphics.renderItem(stack, 0, 0);
                     graphics.renderItemDecorations(font, stack, 0, 0);
-                    poseStack.popPose();
+                    graphics.popMatrix();
                     itemX += 10;
                 }
             }
@@ -729,16 +812,16 @@ public class DebudaHud extends Module {
             float totalW = Mth.clamp(smoothHpWidth + absW, 0.0f, barFullW);
 
             // Track
-            drawRoundedRect(graphics, matrix, barX, barY, barFullW, barH, 2.0f, multiplyAlpha(HUD_TRACK, openAnim));
+            drawRoundedRect(graphics, barX, barY, barFullW, barH, 2.0f, multiplyAlpha(HUD_TRACK, openAnim));
 
             // Golden absorption layer
             if (totalW > smoothHpWidth + 0.5f) {
-                drawRoundedRect(graphics, matrix, barX, barY, totalW, barH, 2.0f, multiplyAlpha(ABSORPTION_GOLD, openAnim));
+                drawRoundedRect(graphics, barX, barY, totalW, barH, 2.0f, multiplyAlpha(ABSORPTION_GOLD, openAnim));
             }
 
             // Accent gradient HP bar
             if (smoothHpWidth > 0.5f) {
-                drawRoundedGradientRect(graphics, matrix, barX, barY, smoothHpWidth, barH, 2.0f,
+                drawRoundedHorizontalGradientRect(graphics, barX, barY, smoothHpWidth, barH, 2.0f,
                         multiplyAlpha(accent, openAnim), multiplyAlpha(getAccentDarkColor(), openAnim));
             }
 
@@ -758,9 +841,9 @@ public class DebudaHud extends Module {
             prevHpWidth = smoothHpWidth;
             prevTotalWidth = totalW;
 
-            updateAndRenderParticles(graphics, matrix, openAnim);
+            updateAndRenderParticles(graphics, openAnim);
 
-            poseStack.popPose();
+            graphics.popMatrix();
 
             // TargetCooldowns below TargetHud
             if (targetCooldowns.getValue() && displayEntity instanceof Player targetPlayer
@@ -769,7 +852,7 @@ public class DebudaHud extends Module {
             }
         }
 
-        private void renderTargetCooldowns(GuiGraphics graphics, Player player, float alphaScale) {
+        private void renderTargetCooldowns(GuiContext graphics, Player player, float alphaScale) {
             Map<TrackedConsumable, Long> cdMap = TARGET_COOLDOWNS.get(player.getUUID());
             List<Map.Entry<TrackedConsumable, Integer>> active = new ArrayList<>();
             long now = System.currentTimeMillis();
@@ -789,7 +872,6 @@ public class DebudaHud extends Module {
 
             if (active.isEmpty()) return;
 
-            PoseStack poseStack = graphics.pose();
             Font font = MC.font;
             int iconBox = 14;
             int stepX = iconBox + 4;
@@ -801,15 +883,15 @@ public class DebudaHud extends Module {
                 TrackedConsumable itemType = entry.getKey();
                 int rem = entry.getValue();
 
-                poseStack.pushPose();
+                graphics.pushMatrix();
                 float cx = startX + iconBox / 2.0f;
                 float cy = startY + iconBox / 2.0f;
-                poseStack.translate(cx, cy, 0.0f);
-                poseStack.scale(alphaScale, alphaScale, 1.0f);
-                poseStack.translate(-iconBox / 2.0f, -iconBox / 2.0f, 0.0f);
-                poseStack.scale(0.85f, 0.85f, 1.0f);
+                graphics.translate(cx, cy);
+                graphics.scale(alphaScale, alphaScale);
+                graphics.translate(-iconBox / 2.0f, -iconBox / 2.0f);
+                graphics.scale(0.85f, 0.85f);
                 graphics.renderItem(itemType.createStack(), 0, 0);
-                poseStack.popPose();
+                graphics.popMatrix();
 
                 String secText = String.valueOf(rem);
                 float ratio = (float) rem / (float) itemType.cooldownSeconds;
@@ -840,7 +922,7 @@ public class DebudaHud extends Module {
             }
         }
 
-        private void updateAndRenderParticles(GuiGraphics graphics, Matrix4f matrix, float alphaScale) {
+        private void updateAndRenderParticles(GuiContext graphics, float alphaScale) {
             long now = System.nanoTime();
             float dt = lastParticleNano == 0L ? 0.0f : Math.min((now - lastParticleNano) / 1.0E9f, 0.05f);
             lastParticleNano = now;
@@ -876,15 +958,15 @@ public class DebudaHud extends Module {
                         int haloCol = (Math.round(alpha * 0.45f) << 24) | baseRgb;
                         float px = x + pX[i] - radius;
                         float py = y + pY[i] - radius;
-                        drawRoundedRect(graphics, matrix, px - 0.6f, py - 0.6f, radius * 2.0f + 1.2f, radius * 2.0f + 1.2f, radius + 0.6f, haloCol);
-                        drawRoundedRect(graphics, matrix, px, py, radius * 2.0f, radius * 2.0f, radius, coreCol);
+                        drawRoundedRect(graphics, px - 0.6f, py - 0.6f, radius * 2.0f + 1.2f, radius * 2.0f + 1.2f, radius + 0.6f, haloCol);
+                        drawRoundedRect(graphics, px, py, radius * 2.0f, radius * 2.0f, radius, coreCol);
                     }
                     i++;
                 }
             }
         }
 
-        private void drawTargetAvatar(GuiGraphics graphics, Matrix4f matrix, LivingEntity entity, int ax, int ay, int size, float alphaScale) {
+        private void drawTargetAvatar(GuiContext graphics, LivingEntity entity, int ax, int ay, int size, float alphaScale) {
             int tint = 0xFFFFFFFF;
             if (entity.hurtTime > 0) {
                 float td = MC.getDeltaTracker().getGameTimeDeltaPartialTick(false);
@@ -895,15 +977,13 @@ public class DebudaHud extends Module {
             tint = multiplyAlpha(tint, alphaScale);
 
             if (entity instanceof AbstractClientPlayer player) {
-                ResourceLocation skin = player.getSkin().texture();
-                // Base face UV (8..16 / 64 = 0.125..0.25)
-                drawTexturedQuad(graphics, matrix, skin, ax, ay, size, size, 0.125f, 0.125f, 0.25f, 0.25f, tint);
-                // Hat overlay UV (40..48 / 64 = 0.625..0.75)
-                drawTexturedQuad(graphics, matrix, skin, ax, ay, size, size, 0.625f, 0.125f, 0.75f, 0.25f, tint);
-                drawRoundedOutline(graphics, matrix, ax, ay, size, size, 2.0f, 0.5f, multiplyAlpha(HUD_RIM, alphaScale));
+                if (!graphics.drawPlayerHead(player.getSkin(), ax, ay, size, tint)) {
+                    drawRoundedRect(graphics, ax, ay, size, size, 3.0f, multiplyAlpha(getBgLightColor(), alphaScale));
+                }
+                drawRoundedOutline(graphics, ax, ay, size, size, 2.0f, 0.5f, multiplyAlpha(HUD_RIM, alphaScale));
             } else {
-                drawRoundedRect(graphics, matrix, ax, ay, size, size, 3.0f, multiplyAlpha(getBgLightColor(), alphaScale));
-                drawRoundedOutline(graphics, matrix, ax, ay, size, size, 3.0f, 0.5f, multiplyAlpha(HUD_RIM, alphaScale));
+                drawRoundedRect(graphics, ax, ay, size, size, 3.0f, multiplyAlpha(getBgLightColor(), alphaScale));
+                drawRoundedOutline(graphics, ax, ay, size, size, 3.0f, 0.5f, multiplyAlpha(HUD_RIM, alphaScale));
             }
         }
 
@@ -968,9 +1048,7 @@ public class DebudaHud extends Module {
         }
 
         @Override
-        void render(GuiGraphics graphics, float tickDelta, boolean inChat) {
-            PoseStack poseStack = graphics.pose();
-            Matrix4f matrix = poseStack.last().pose();
+        void render(GuiContext graphics, float tickDelta, boolean inChat) {
             Font font = MC.font;
             float textScale = 0.76f;
 
@@ -1002,12 +1080,12 @@ public class DebudaHud extends Module {
             }
             this.width = Math.round(maxW);
 
-            drawTacticalPanel(graphics, matrix, x, y, width, height, 2.5f, 0.5f,
+            drawTacticalPanel(graphics, x, y, width, height, 2.5f, 0.5f,
                     HUD_RIM, HUD_BG, 9.0f, getAccentGlowColor(), 1.0f);
 
             float headerY = y + 2.0f;
-            drawPotionBottleIcon(graphics, matrix, x + 7.5f, headerY + 6.0f, 4.0f, getSecondaryTextColor());
-            drawRect(graphics, matrix, x + 14.0f, headerY + 3.5f, 1.0f, 5.0f, HUD_RIM);
+            drawPotionBottleIcon(graphics, x + 7.5f, headerY + 6.0f, 4.0f, getSecondaryTextColor());
+            drawRect(graphics, x + 14.0f, headerY + 3.5f, 1.0f, 5.0f, HUD_RIM);
 
             if (entries.isEmpty() && inChat) {
                 float rowTextY = headerY + (12.0f - font.lineHeight * textScale) / 2.0f + 0.5f;
@@ -1025,13 +1103,9 @@ public class DebudaHud extends Module {
                 float spriteY = rowY + (13.0f - 8.0f) / 2.0f;
                 float textY = rowY + (13.0f - font.lineHeight * textScale) / 2.0f + 0.5f;
 
-                try {
-                    TextureAtlasSprite sprite = MC.getMobEffectTextures().get(entry.type);
-                    drawTexturedQuad(graphics, matrix, sprite.atlasLocation(),
-                            x + 18.0f + slideX, spriteY, 8.0f, 8.0f,
-                            sprite.getU0(), sprite.getV0(), sprite.getU1(), sprite.getV1(),
-                            multiplyAlpha(0xFFFFFFFF, anim));
-                } catch (Throwable ignored) {
+                int effectTint = 0xFF000000 | (entry.type.value().getColor() & 0x00FFFFFF);
+                if (!graphics.drawMobEffectIcon(entry.type, Math.round(x + 18.0f + slideX), Math.round(spriteY), 8, multiplyAlpha(0xFFFFFFFF, anim))) {
+                    drawRoundedRect(graphics, x + 18.0f + slideX, spriteY + 1.0f, 6.0f, 6.0f, 1.5f, multiplyAlpha(effectTint, anim));
                 }
 
                 drawScaledText(graphics, entry.displayName, x + 28.0f + slideX, textY, textScale, multiplyAlpha(TEXT_PRIMARY, anim));
@@ -1073,9 +1147,7 @@ public class DebudaHud extends Module {
         }
 
         @Override
-        void render(GuiGraphics graphics, float tickDelta, boolean inChat) {
-            PoseStack poseStack = graphics.pose();
-            Matrix4f matrix = poseStack.last().pose();
+        void render(GuiContext graphics, float tickDelta, boolean inChat) {
             Font font = MC.font;
             float textScale = 0.76f;
 
@@ -1105,12 +1177,12 @@ public class DebudaHud extends Module {
             int calcW = (int) Math.ceil(18.0f + maxNameW + 12.0f + maxBindW + 7.0f);
             this.width = Math.max(76, calcW);
 
-            drawTacticalPanel(graphics, matrix, x, y, width, height, 2.5f, 0.5f,
+            drawTacticalPanel(graphics, x, y, width, height, 2.5f, 0.5f,
                     HUD_RIM, HUD_BG, 9.0f, getAccentGlowColor(), 1.0f);
 
             float headerY = y + 2.0f;
-            drawKeyboardIcon(graphics, matrix, x + 7.5f, headerY + 6.0f, 4.2f, getSecondaryTextColor());
-            drawRect(graphics, matrix, x + 14.0f, headerY + 3.5f, 1.0f, 5.0f, HUD_RIM);
+            drawKeyboardIcon(graphics, x + 7.5f, headerY + 6.0f, 4.2f, getSecondaryTextColor());
+            drawRect(graphics, x + 14.0f, headerY + 3.5f, 1.0f, 5.0f, HUD_RIM);
 
             if (entries.isEmpty() && inChat) {
                 float textY = headerY + (12.0f - font.lineHeight * textScale) / 2.0f + 0.5f;
@@ -1185,9 +1257,7 @@ public class DebudaHud extends Module {
         }
 
         @Override
-        void render(GuiGraphics graphics, float tickDelta, boolean inChat) {
-            PoseStack poseStack = graphics.pose();
-            Matrix4f matrix = poseStack.last().pose();
+        void render(GuiContext graphics, float tickDelta, boolean inChat) {
             Font font = MC.font;
             float textScale = 0.76f;
 
@@ -1195,12 +1265,12 @@ public class DebudaHud extends Module {
             this.width = 150;
             this.height = Math.max(16, 14 + count * 14 + (count > 0 ? 3 : 0));
 
-            drawTacticalPanel(graphics, matrix, x, y, width, height, 2.5f, 0.5f,
+            drawTacticalPanel(graphics, x, y, width, height, 2.5f, 0.5f,
                     HUD_RIM, HUD_BG, 9.0f, getAccentGlowColor(), 1.0f);
 
             float headerY = y + 2.0f;
-            drawStopwatchIcon(graphics, matrix, x + 8.0f, headerY + 6.0f, 4.2f, getSecondaryTextColor());
-            drawRect(graphics, matrix, x + 14.0f, headerY + 3.5f, 1.0f, 5.0f, HUD_RIM);
+            drawStopwatchIcon(graphics, x + 8.0f, headerY + 6.0f, 4.2f, getSecondaryTextColor());
+            drawRect(graphics, x + 14.0f, headerY + 3.5f, 1.0f, 5.0f, HUD_RIM);
             float titleY = headerY + (12.0f - font.lineHeight * textScale) / 2.0f + 0.5f;
             drawScaledText(graphics, "Cooldowns", x + 18.0f, titleY, textScale, getSecondaryTextColor());
 
@@ -1209,11 +1279,11 @@ public class DebudaHud extends Module {
                 float rowY = y + 15.0f + idx * 14.0f;
                 float textY = rowY + (11.0f - font.lineHeight * textScale) / 2.0f;
 
-                poseStack.pushPose();
-                poseStack.translate(x + 17.0f, rowY + 1.0f, 200.0f);
-                poseStack.scale(0.50f, 0.50f, 1.0f);
+                graphics.pushMatrix();
+                graphics.translate(x + 17.0f, rowY + 1.0f);
+                graphics.scale(0.50f, 0.50f);
                 graphics.renderItem(entry.stack, 0, 0);
-                poseStack.popPose();
+                graphics.popMatrix();
 
                 drawScaledText(graphics, entry.label, x + 27.0f, textY, textScale, TEXT_PRIMARY);
 
@@ -1224,10 +1294,10 @@ public class DebudaHud extends Module {
                 float barX = x + 27.0f;
                 float barY = rowY + 11.5f;
                 float barFullW = width - 33.0f;
-                drawRoundedRect(graphics, matrix, barX, barY, barFullW, 1.6f, 0.6f, HUD_TRACK);
+                drawRoundedRect(graphics, barX, barY, barFullW, 1.6f, 0.6f, HUD_TRACK);
                 float fillW = barFullW * Mth.clamp(entry.progress, 0.0f, 1.0f);
                 if (fillW > 0.5f) {
-                    drawRoundedRect(graphics, matrix, barX, barY, fillW, 1.6f, 0.6f, getAccentColor());
+                    drawRoundedRect(graphics, barX, barY, fillW, 1.6f, 0.6f, getAccentColor());
                 }
                 idx++;
             }
@@ -1271,31 +1341,29 @@ public class DebudaHud extends Module {
         }
 
         @Override
-        void render(GuiGraphics graphics, float tickDelta, boolean inChat) {
-            PoseStack poseStack = graphics.pose();
-            Matrix4f matrix = poseStack.last().pose();
+        void render(GuiContext graphics, float tickDelta, boolean inChat) {
             Font font = MC.font;
 
             int count = Math.max(1, armorItems.size());
             this.height = 16;
             this.width = 18 + count * 14 + 3;
 
-            drawTacticalPanel(graphics, matrix, x, y, width, height, 2.5f, 0.5f,
+            drawTacticalPanel(graphics, x, y, width, height, 2.5f, 0.5f,
                     HUD_RIM, HUD_BG, 9.0f, getAccentGlowColor(), 1.0f);
 
-            drawShieldIcon(graphics, matrix, x + 7.5f, y + height / 2.0f, 4.2f, getSecondaryTextColor());
-            drawRect(graphics, matrix, x + 14.0f, y + (height - 6.0f) / 2.0f, 1.0f, 6.0f, HUD_RIM);
+            drawShieldIcon(graphics, x + 7.5f, y + height / 2.0f, 4.2f, getSecondaryTextColor());
+            drawRect(graphics, x + 14.0f, y + (height - 6.0f) / 2.0f, 1.0f, 6.0f, HUD_RIM);
 
             if (armorItems.isEmpty()) return;
 
             int offsetX = 18;
             for (ItemStack stack : armorItems) {
-                poseStack.pushPose();
-                poseStack.translate(x + offsetX, y + 2.5f, 200.0f);
-                poseStack.scale(0.70f, 0.70f, 1.0f);
+                graphics.pushMatrix();
+                graphics.translate(x + offsetX, y + 2.5f);
+                graphics.scale(0.70f, 0.70f);
                 graphics.renderItem(stack, 0, 0);
                 graphics.renderItemDecorations(font, stack, 0, 0);
-                poseStack.popPose();
+                graphics.popMatrix();
                 offsetX += 14;
             }
         }
@@ -1316,8 +1384,7 @@ public class DebudaHud extends Module {
         }
 
         @Override
-        void render(GuiGraphics graphics, float tickDelta, boolean inChat) {
-            Matrix4f matrix = graphics.pose().last().pose();
+        void render(GuiContext graphics, float tickDelta, boolean inChat) {
             Font font = MC.font;
             float textScale = 0.76f;
 
@@ -1329,11 +1396,11 @@ public class DebudaHud extends Module {
             this.height = 16;
             this.width = (int) Math.ceil(font.width(text) * textScale + 26.0f);
 
-            drawTacticalPanel(graphics, matrix, x, y, width, height, 2.5f, 0.5f,
+            drawTacticalPanel(graphics, x, y, width, height, 2.5f, 0.5f,
                     HUD_RIM, HUD_BG, 9.0f, getAccentGlowColor(), 1.0f);
 
-            drawGlobeIcon(graphics, matrix, x + 8.0f, y + height / 2.0f, 4.2f, getSecondaryTextColor());
-            drawRect(graphics, matrix, x + 14.5f, y + (height - 6.0f) / 2.0f, 1.0f, 6.0f, HUD_RIM);
+            drawGlobeIcon(graphics, x + 8.0f, y + height / 2.0f, 4.2f, getSecondaryTextColor());
+            drawRect(graphics, x + 14.5f, y + (height - 6.0f) / 2.0f, 1.0f, 6.0f, HUD_RIM);
 
             float textY = y + (height - font.lineHeight * textScale) / 2.0f + 0.5f;
             drawScaledText(graphics, text, x + 19.0f, textY, textScale, TEXT_PRIMARY);
@@ -1355,8 +1422,7 @@ public class DebudaHud extends Module {
         }
 
         @Override
-        void render(GuiGraphics graphics, float tickDelta, boolean inChat) {
-            Matrix4f matrix = graphics.pose().last().pose();
+        void render(GuiContext graphics, float tickDelta, boolean inChat) {
             Font font = MC.font;
             float textScale = 0.76f;
 
@@ -1368,11 +1434,11 @@ public class DebudaHud extends Module {
             this.height = 16;
             this.width = (int) Math.ceil(font.width(text) * textScale + 26.0f);
 
-            drawTacticalPanel(graphics, matrix, x, y, width, height, 2.5f, 0.5f,
+            drawTacticalPanel(graphics, x, y, width, height, 2.5f, 0.5f,
                     HUD_RIM, HUD_BG, 9.0f, getAccentGlowColor(), 1.0f);
 
-            drawRunnerIcon(graphics, matrix, x + 8.0f, y + height / 2.0f, 4.2f, getSecondaryTextColor());
-            drawRect(graphics, matrix, x + 14.5f, y + (height - 6.0f) / 2.0f, 1.0f, 6.0f, HUD_RIM);
+            drawRunnerIcon(graphics, x + 8.0f, y + height / 2.0f, 4.2f, getSecondaryTextColor());
+            drawRect(graphics, x + 14.5f, y + (height - 6.0f) / 2.0f, 1.0f, 6.0f, HUD_RIM);
 
             float textY = y + (height - font.lineHeight * textScale) / 2.0f + 0.5f;
             drawScaledText(graphics, text, x + 19.0f, textY, textScale, TEXT_PRIMARY);
@@ -1402,9 +1468,7 @@ public class DebudaHud extends Module {
         }
 
         @Override
-        void render(GuiGraphics graphics, float tickDelta, boolean inChat) {
-            PoseStack poseStack = graphics.pose();
-            Matrix4f matrix = poseStack.last().pose();
+        void render(GuiContext graphics, float tickDelta, boolean inChat) {
             Font font = MC.font;
             float textScale = 0.76f;
 
@@ -1419,9 +1483,9 @@ public class DebudaHud extends Module {
 
             if (ACTIVE_NOTIFICATIONS.isEmpty()) {
                 smoothYMap.clear();
-                drawTacticalPanel(graphics, matrix, x, y, TOAST_W, TOAST_H, 2.5f, 0.5f,
+                drawTacticalPanel(graphics, x, y, TOAST_W, TOAST_H, 2.5f, 0.5f,
                         HUD_RIM, HUD_BG, 9.0f, getAccentGlowColor(), 0.55f);
-                drawBellIcon(graphics, matrix, x + 9.0f, y + TOAST_H / 2.0f, 4.2f, multiplyAlpha(getSecondaryTextColor(), 0.75f));
+                drawBellIcon(graphics, x + 9.0f, y + TOAST_H / 2.0f, 4.2f, multiplyAlpha(getSecondaryTextColor(), 0.75f));
                 float ty = y + (TOAST_H - font.lineHeight * textScale) / 2.0f + 0.5f;
                 drawScaledText(graphics, "Notifications", x + 18.0f, ty, textScale, multiplyAlpha(getSecondaryTextColor(), 0.75f));
                 return;
@@ -1457,11 +1521,11 @@ public class DebudaHud extends Module {
                 }
 
                 float drawX = x + offsetX;
-                drawTacticalPanel(graphics, matrix, drawX, curY, TOAST_W, TOAST_H, 2.5f, 0.5f,
+                drawTacticalPanel(graphics, drawX, curY, TOAST_W, TOAST_H, 2.5f, 0.5f,
                         HUD_RIM, HUD_BG, 9.0f, getAccentGlowColor(), alpha);
 
                 int iconCol = toast.accentColor == DEFAULT_ACCENT ? getAccentColor() : toast.accentColor;
-                drawBellIcon(graphics, matrix, drawX + 9.0f, curY + TOAST_H / 2.0f, 4.2f, multiplyAlpha(iconCol, alpha));
+                drawBellIcon(graphics, drawX + 9.0f, curY + TOAST_H / 2.0f, 4.2f, multiplyAlpha(iconCol, alpha));
 
                 float ty = curY + (TOAST_H - font.lineHeight * textScale) / 2.0f + 0.5f;
                 drawScaledText(graphics, toast.message, drawX + 18.0f, ty, textScale, multiplyAlpha(TEXT_PRIMARY, alpha));
@@ -1469,7 +1533,7 @@ public class DebudaHud extends Module {
                 float lifeFrac = 1.0f - Mth.clamp((float) elapsed / (float) toast.durationMs, 0.0f, 1.0f);
                 float barW = (TOAST_W - 6.0f) * lifeFrac;
                 if (barW > 0.5f) {
-                    drawRect(graphics, matrix, drawX + 3.0f, curY + TOAST_H - 2.0f, barW, 1.1f, multiplyAlpha(iconCol, alpha * 0.85f));
+                    drawRect(graphics, drawX + 3.0f, curY + TOAST_H - 2.0f, barW, 1.1f, multiplyAlpha(iconCol, alpha * 0.85f));
                 }
             }
 
@@ -1503,7 +1567,6 @@ public class DebudaHud extends Module {
     private static final class SmoothRowAnimator {
         private final long durationMs;
         private final Map<String, Float> progress = new HashMap<>();
-        private final Map<String, Boolean> entering = new HashMap<>();
         private long lastTickMs = 0L;
 
         SmoothRowAnimator(long durationMs) {
@@ -1519,7 +1582,6 @@ public class DebudaHud extends Module {
 
         float enter(String key) {
             float delta = step();
-            entering.put(key, true);
             float val = Math.min(1.0f, progress.getOrDefault(key, 0.0f) + delta);
             progress.put(key, val);
             return val * val * (3.0f - 2.0f * val);
@@ -1527,7 +1589,6 @@ public class DebudaHud extends Module {
 
         float exit(String key) {
             float delta = step();
-            entering.put(key, false);
             float val = Math.max(0.0f, progress.getOrDefault(key, 1.0f) - delta);
             progress.put(key, val);
             return val * val * (3.0f - 2.0f * val);
@@ -1655,7 +1716,7 @@ public class DebudaHud extends Module {
     }
 
     // =========================================================================
-    // Reflection Integration with wtf.onetap ModuleManager
+    // Reflection Integration with wtf.onetap ModuleManager & EventBus
     // =========================================================================
 
     private void initReflectionIfNeeded() {
@@ -1685,22 +1746,27 @@ public class DebudaHud extends Module {
                 }
                 if (instance != null) {
                     for (Method m : cls.getMethods()) {
-                        if (m.getParameterCount() == 0 && m.getName().toLowerCase().contains("modulemanager")) {
+                        String lower = m.getName().toLowerCase();
+                        if (m.getParameterCount() == 0 && lower.contains("modulemanager")) {
                             moduleManagerInstance = m.invoke(instance);
-                            break;
+                        } else if (m.getParameterCount() == 0 && (lower.contains("eventbus") || lower.contains("eventmanager"))) {
+                            eventBusInstance = m.invoke(instance);
                         }
                     }
                     if (moduleManagerInstance == null) {
                         for (Field f : cls.getDeclaredFields()) {
-                            if (f.getName().toLowerCase().contains("modulemanager")) {
+                            String lower = f.getName().toLowerCase();
+                            if (lower.contains("modulemanager")) {
                                 f.setAccessible(true);
                                 moduleManagerInstance = f.get(instance);
-                                break;
+                            } else if (lower.contains("eventbus") || lower.contains("eventmanager")) {
+                                f.setAccessible(true);
+                                eventBusInstance = f.get(instance);
                             }
                         }
                     }
                 }
-                if (moduleManagerInstance != null) break;
+                if (moduleManagerInstance != null || eventBusInstance != null) break;
             } catch (Throwable ignored) {
             }
         }
@@ -1770,6 +1836,45 @@ public class DebudaHud extends Module {
                     }
                 }
                 break;
+            }
+        }
+    }
+
+    private void toggleEventBusRegistration(boolean register) {
+        if (eventBusInstance == null) return;
+        String targetName = register ? "register" : "unregister";
+        String altName = register ? "subscribe" : "unsubscribe";
+
+        for (Method m : eventBusInstance.getClass().getMethods()) {
+            String name = m.getName();
+            if (!name.equals(targetName) && !name.equals(altName)) continue;
+            Class<?>[] params = m.getParameterTypes();
+            try {
+                if (params.length == 1 && params[0].isAssignableFrom(this.getClass())) {
+                    m.invoke(eventBusInstance, this);
+                    return;
+                }
+                if (register && params.length == 2 && params[0] == Class.class && params[1].isInterface()) {
+                    if (functionalListenerProxy == null) {
+                        functionalListenerProxy = Proxy.newProxyInstance(
+                                params[1].getClassLoader(),
+                                new Class<?>[]{params[1]},
+                                (proxy, method, args) -> {
+                                    if (args != null && args.length == 1 && args[0] instanceof Render2DEvent ev) {
+                                        onRender2D(ev);
+                                    }
+                                    return null;
+                                }
+                        );
+                    }
+                    m.invoke(eventBusInstance, Render2DEvent.class, functionalListenerProxy);
+                    return;
+                }
+                if (!register && params.length == 2 && params[0] == Class.class && functionalListenerProxy != null) {
+                    m.invoke(eventBusInstance, Render2DEvent.class, functionalListenerProxy);
+                    return;
+                }
+            } catch (Throwable ignored) {
             }
         }
     }
@@ -1848,7 +1953,7 @@ public class DebudaHud extends Module {
             return "M" + (keyCode + 1);
         }
         try {
-            String raw = InputConstants.getKey(keyCode, 0).getName();
+            String raw = InputConstants.Type.KEYSYM.getOrCreate(keyCode).getName();
             String cleaned = raw.replace("key.keyboard.", "").replace("key.mouse.", "M");
             return cleaned.toUpperCase();
         } catch (Throwable ignored) {
@@ -1856,19 +1961,27 @@ public class DebudaHud extends Module {
         }
     }
 
-    private GuiGraphics extractGuiGraphics(Object event) {
-        for (String name : new String[]{"getContext", "getDrawContext", "getGuiGraphics", "context", "drawContext", "guiGraphics"}) {
+    private Object extractGraphicsObject(Object event) {
+        for (String name : new String[]{"getContext", "getDrawContext", "getGuiGraphics", "getGraphics", "context", "drawContext", "guiGraphics", "graphics"}) {
             try {
                 Method m = event.getClass().getMethod(name);
                 Object v = m.invoke(event);
-                if (v instanceof GuiGraphics gg) return gg;
+                if (v != null && GuiContext.isGraphicsObject(v)) return v;
             } catch (Throwable ignored) {
             }
             try {
                 Field f = event.getClass().getDeclaredField(name);
                 f.setAccessible(true);
                 Object v = f.get(event);
-                if (v instanceof GuiGraphics gg) return gg;
+                if (v != null && GuiContext.isGraphicsObject(v)) return v;
+            } catch (Throwable ignored) {
+            }
+        }
+        for (Field f : event.getClass().getDeclaredFields()) {
+            try {
+                f.setAccessible(true);
+                Object v = f.get(event);
+                if (v != null && GuiContext.isGraphicsObject(v)) return v;
             } catch (Throwable ignored) {
             }
         }
@@ -1895,253 +2008,426 @@ public class DebudaHud extends Module {
     }
 
     // =========================================================================
-    // Low-Level 2D Vector, Rounded Rect & Icon Primitives (MC 1.21.5+ Safe)
+    // Version-Agnostic GuiContext Adapter (MC 1.21.6–1.21.11+ Matrix3x2fStack)
     // =========================================================================
 
-    private void drawScaledText(GuiGraphics graphics, String text, float x, float y, float scale, int color) {
+    private static final class GuiContext {
+        private static Class<?> cachedClass;
+        private static MethodHandle mhPose;
+        private static MethodHandle mhFill;
+        private static MethodHandle mhDrawString;
+        private static MethodHandle mhRenderItem;
+        private static MethodHandle mhRenderItemDecorations;
+        private static MethodHandle mhEnableScissor;
+        private static MethodHandle mhDisableScissor;
+
+        private static MethodHandle mhPushMatrix;
+        private static MethodHandle mhPopMatrix;
+        private static MethodHandle mhTranslate2D;
+        private static MethodHandle mhScale2D;
+        private static boolean is3DPoseStack;
+
+        private static MethodHandle mhPlayerFaceDraw;
+        private static MethodHandle mhPlayerFaceDrawTinted;
+        private static MethodHandle mhGetMobEffectSprite;
+        private static MethodHandle mhBlitSprite;
+        private static Object guiTexturedPipeline;
+        private static boolean extraHandlesResolved;
+
+        private final Object handle;
+        private final Object poseObj;
+
+        private GuiContext(Object handle, Object poseObj) {
+            this.handle = handle;
+            this.poseObj = poseObj;
+        }
+
+        static boolean isGraphicsObject(Object obj) {
+            String name = obj.getClass().getName();
+            return name.contains("GuiGraphics") || name.contains("DrawContext");
+        }
+
+        static GuiContext wrap(Object graphicsObj) {
+            if (graphicsObj == null) return null;
+            try {
+                Class<?> cls = graphicsObj.getClass();
+                if (cachedClass != cls) {
+                    MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+                    mhPose = lookup.unreflect(cls.getMethod("pose"));
+                    mhFill = lookup.unreflect(cls.getMethod("fill", int.class, int.class, int.class, int.class, int.class));
+                    mhDrawString = lookup.unreflect(cls.getMethod("drawString", Font.class, String.class, int.class, int.class, int.class, boolean.class));
+                    mhRenderItem = lookup.unreflect(cls.getMethod("renderItem", ItemStack.class, int.class, int.class));
+                    mhRenderItemDecorations = lookup.unreflect(cls.getMethod("renderItemDecorations", Font.class, ItemStack.class, int.class, int.class));
+                    mhEnableScissor = lookup.unreflect(cls.getMethod("enableScissor", int.class, int.class, int.class, int.class));
+                    mhDisableScissor = lookup.unreflect(cls.getMethod("disableScissor"));
+
+                    Object samplePose = mhPose.invoke(graphicsObj);
+                    Class<?> poseCls = samplePose.getClass();
+                    try {
+                        mhPushMatrix = lookup.unreflect(poseCls.getMethod("pushMatrix"));
+                        mhPopMatrix = lookup.unreflect(poseCls.getMethod("popMatrix"));
+                        mhTranslate2D = lookup.unreflect(poseCls.getMethod("translate", float.class, float.class));
+                        mhScale2D = lookup.unreflect(poseCls.getMethod("scale", float.class, float.class));
+                        is3DPoseStack = false;
+                    } catch (NoSuchMethodException e) {
+                        mhPushMatrix = lookup.unreflect(poseCls.getMethod("pushPose"));
+                        mhPopMatrix = lookup.unreflect(poseCls.getMethod("popPose"));
+                        mhTranslate2D = lookup.unreflect(poseCls.getMethod("translate", float.class, float.class, float.class));
+                        mhScale2D = lookup.unreflect(poseCls.getMethod("scale", float.class, float.class, float.class));
+                        is3DPoseStack = true;
+                    }
+
+                    resolveExtraHandles(lookup, cls);
+                    cachedClass = cls;
+                }
+                Object pose = mhPose.invoke(graphicsObj);
+                return new GuiContext(graphicsObj, pose);
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+
+        private static void resolveExtraHandles(MethodHandles.Lookup lookup, Class<?> graphicsCls) {
+            if (extraHandlesResolved) return;
+            extraHandlesResolved = true;
+
+            try {
+                Class<?> pfr = Class.forName("net.minecraft.client.gui.components.PlayerFaceRenderer");
+                for (Method m : pfr.getMethods()) {
+                    if (!m.getName().equals("draw")) continue;
+                    Class<?>[] p = m.getParameterTypes();
+                    if (p.length == 5 && p[0].isAssignableFrom(graphicsCls) && p[2] == int.class && p[3] == int.class && p[4] == int.class) {
+                        mhPlayerFaceDraw = lookup.unreflect(m);
+                    } else if (p.length == 8 && p[0].isAssignableFrom(graphicsCls) && p[7] == int.class) {
+                        mhPlayerFaceDrawTinted = lookup.unreflect(m);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+
+            try {
+                Class<?> pipelinesCls = Class.forName("net.minecraft.client.renderer.RenderPipelines");
+                Field f = pipelinesCls.getField("GUI_TEXTURED");
+                guiTexturedPipeline = f.get(null);
+
+                Class<?> guiCls = Class.forName("net.minecraft.client.gui.Gui");
+                mhGetMobEffectSprite = lookup.unreflect(guiCls.getMethod("getMobEffectSprite", Holder.class));
+
+                for (Method m : graphicsCls.getMethods()) {
+                    if (!m.getName().equals("blitSprite")) continue;
+                    Class<?>[] p = m.getParameterTypes();
+                    if (p.length == 7 && p[0].isInstance(guiTexturedPipeline) && p[6] == int.class) {
+                        mhBlitSprite = lookup.unreflect(m);
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        void pushMatrix() {
+            try {
+                mhPushMatrix.invoke(poseObj);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        void popMatrix() {
+            try {
+                mhPopMatrix.invoke(poseObj);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        void translate(float x, float y) {
+            try {
+                if (is3DPoseStack) {
+                    mhTranslate2D.invoke(poseObj, x, y, 0.0f);
+                } else {
+                    mhTranslate2D.invoke(poseObj, x, y);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        void scale(float sx, float sy) {
+            try {
+                if (is3DPoseStack) {
+                    mhScale2D.invoke(poseObj, sx, sy, 1.0f);
+                } else {
+                    mhScale2D.invoke(poseObj, sx, sy);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        void fill(int x1, int y1, int x2, int y2, int color) {
+            try {
+                mhFill.invoke(handle, x1, y1, x2, y2, color);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        void fillFloat(float x, float y, float w, float h, int color) {
+            if (w <= 0.0f || h <= 0.0f || ((color >>> 24) & 0xFF) == 0) return;
+            pushMatrix();
+            translate(x, y);
+            scale(w, h);
+            fill(0, 0, 1, 1, color);
+            popMatrix();
+        }
+
+        void drawString(Font font, String text, int x, int y, int color, boolean shadow) {
+            try {
+                mhDrawString.invoke(handle, font, text, x, y, color, shadow);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        void renderItem(ItemStack stack, int x, int y) {
+            try {
+                mhRenderItem.invoke(handle, stack, x, y);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        void renderItemDecorations(Font font, ItemStack stack, int x, int y) {
+            try {
+                mhRenderItemDecorations.invoke(handle, font, stack, x, y);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        void enableScissor(int x1, int y1, int x2, int y2) {
+            try {
+                mhEnableScissor.invoke(handle, x1, y1, x2, y2);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        void disableScissor() {
+            try {
+                mhDisableScissor.invoke(handle);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        boolean drawPlayerHead(Object skinObj, int x, int y, int size, int tint) {
+            if (skinObj == null) return false;
+            try {
+                if (mhPlayerFaceDrawTinted != null) {
+                    mhPlayerFaceDrawTinted.invoke(handle, skinObj, x, y, size, true, false, tint);
+                    return true;
+                }
+                if (mhPlayerFaceDraw != null) {
+                    mhPlayerFaceDraw.invoke(handle, skinObj, x, y, size);
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+            return false;
+        }
+
+        boolean drawMobEffectIcon(Holder<MobEffect> effect, int x, int y, int size, int color) {
+            if (mhGetMobEffectSprite == null || mhBlitSprite == null || guiTexturedPipeline == null) return false;
+            try {
+                Object spriteId = mhGetMobEffectSprite.invoke(effect);
+                if (spriteId != null) {
+                    mhBlitSprite.invoke(handle, guiTexturedPipeline, spriteId, x, y, size, size, color);
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+            return false;
+        }
+    }
+
+    // =========================================================================
+    // Low-Level 2D Sub-Pixel Vector, Rounded Rect & Icon Primitives
+    // =========================================================================
+
+    private void drawScaledText(GuiContext graphics, String text, float x, float y, float scale, int color) {
         if (((color >>> 24) & 0xFF) < 3) return;
-        PoseStack poseStack = graphics.pose();
-        poseStack.pushPose();
-        poseStack.translate(x, y, 0.0f);
-        poseStack.scale(scale, scale, 1.0f);
+        graphics.pushMatrix();
+        graphics.translate(x, y);
+        graphics.scale(scale, scale);
         graphics.drawString(MC.font, text, 0, 0, color, false);
-        poseStack.popPose();
+        graphics.popMatrix();
     }
 
-    private static void drawRect(GuiGraphics graphics, Matrix4f matrix, float x, float y, float w, float h, int color) {
-        if (w <= 0.0f || h <= 0.0f || ((color >>> 24) & 0xFF) == 0) return;
-        float a = ((color >>> 24) & 0xFF) / 255.0f;
-        float r = ((color >> 16) & 0xFF) / 255.0f;
-        float g = ((color >> 8) & 0xFF) / 255.0f;
-        float b = (color & 0xFF) / 255.0f;
-
-        graphics.drawSpecial(bufferSource -> {
-            VertexConsumer vc = bufferSource.getBuffer(RenderType.gui());
-            vc.addVertex(matrix, x, y + h, 0.0f).setColor(r, g, b, a);
-            vc.addVertex(matrix, x + w, y + h, 0.0f).setColor(r, g, b, a);
-            vc.addVertex(matrix, x + w, y, 0.0f).setColor(r, g, b, a);
-            vc.addVertex(matrix, x, y, 0.0f).setColor(r, g, b, a);
-        });
+    private static void drawRect(GuiContext graphics, float x, float y, float w, float h, int color) {
+        graphics.fillFloat(x, y, w, h, color);
     }
 
-    private static void drawRoundedRect(GuiGraphics graphics, Matrix4f matrix, float x, float y, float w, float h, float radius, int color) {
+    private static void drawRoundedRect(GuiContext graphics, float x, float y, float w, float h, float radius, int color) {
         if (w <= 0.0f || h <= 0.0f || ((color >>> 24) & 0xFF) == 0) return;
         float r = Math.min(radius, Math.min(w, h) / 2.0f);
-        if (r <= 0.25f) {
-            drawRect(graphics, matrix, x, y, w, h, color);
+        if (r <= 0.35f) {
+            graphics.fillFloat(x, y, w, h, color);
             return;
         }
 
-        float a = ((color >>> 24) & 0xFF) / 255.0f;
-        float red = ((color >> 16) & 0xFF) / 255.0f;
-        float green = ((color >> 8) & 0xFF) / 255.0f;
-        float blue = (color & 0xFF) / 255.0f;
+        // Center body
+        if (h - 2.0f * r > 0.0f) {
+            graphics.fillFloat(x, y + r, w, h - 2.0f * r, color);
+        }
 
-        float cx = x + w / 2.0f;
-        float cy = y + h / 2.0f;
-        int segs = 8;
-
-        List<float[]> perimeter = new ArrayList<>((segs + 1) * 4);
-        collectArcPoints(perimeter, x + w - r, y + r, r, -Math.PI / 2.0, 0.0, segs);
-        collectArcPoints(perimeter, x + w - r, y + h - r, r, 0.0, Math.PI / 2.0, segs);
-        collectArcPoints(perimeter, x + r, y + h - r, r, Math.PI / 2.0, Math.PI, segs);
-        collectArcPoints(perimeter, x + r, y + r, r, Math.PI, Math.PI * 1.5, segs);
-
-        graphics.drawSpecial(bufferSource -> {
-            VertexConsumer vc = bufferSource.getBuffer(RenderType.gui());
-            int count = perimeter.size();
-            for (int i = 0; i < count; i++) {
-                float[] p1 = perimeter.get(i);
-                float[] p2 = perimeter.get((i + 1) % count);
-                // Emit triangle (center, p2, p1) as a degenerate QUAD for RenderType.gui()
-                vc.addVertex(matrix, cx, cy, 0.0f).setColor(red, green, blue, a);
-                vc.addVertex(matrix, p2[0], p2[1], 0.0f).setColor(red, green, blue, a);
-                vc.addVertex(matrix, p1[0], p1[1], 0.0f).setColor(red, green, blue, a);
-                vc.addVertex(matrix, p1[0], p1[1], 0.0f).setColor(red, green, blue, a);
+        // Top & bottom rounded caps using 0.5px sub-pixel scanlines
+        float step = 0.5f;
+        for (float dy = 0.0f; dy < r; dy += step) {
+            float stripH = Math.min(step, r - dy);
+            float dist = r - (dy + stripH * 0.5f);
+            float chord = (float) Math.sqrt(Math.max(0.0f, r * r - dist * dist));
+            float inset = r - chord;
+            float rowW = w - 2.0f * inset;
+            if (rowW > 0.0f) {
+                graphics.fillFloat(x + inset, y + dy, rowW, stripH, color);
+                graphics.fillFloat(x + inset, y + h - dy - stripH, rowW, stripH, color);
             }
-        });
+        }
     }
 
-    private static void drawRoundedGradientRect(GuiGraphics graphics, Matrix4f matrix, float x, float y, float w, float h,
-                                                float radius, int leftColor, int rightColor) {
+    private static void drawRoundedHorizontalGradientRect(GuiContext graphics, float x, float y, float w, float h,
+                                                          float radius, int leftColor, int rightColor) {
         if (w <= 0.0f || h <= 0.0f) return;
+        int steps = Math.max(4, Math.min(28, (int) Math.ceil(w / 3.0f)));
+        float sliceW = w / steps;
         float r = Math.min(radius, Math.min(w, h) / 2.0f);
-        float cx = x + w / 2.0f;
-        float cy = y + h / 2.0f;
-        int midCol = lerpColor(leftColor, rightColor, 0.5f);
-        int segs = 8;
 
-        List<float[]> perimeter = new ArrayList<>((segs + 1) * 4);
-        collectArcPoints(perimeter, x + w - r, y + r, r, -Math.PI / 2.0, 0.0, segs);
-        collectArcPoints(perimeter, x + w - r, y + h - r, r, 0.0, Math.PI / 2.0, segs);
-        collectArcPoints(perimeter, x + r, y + h - r, r, Math.PI / 2.0, Math.PI, segs);
-        collectArcPoints(perimeter, x + r, y + r, r, Math.PI, Math.PI * 1.5, segs);
+        for (int i = 0; i < steps; i++) {
+            float sx = x + i * sliceW;
+            float sw = (i == steps - 1) ? (x + w - sx) : sliceW;
+            float t = (i + 0.5f) / steps;
+            int col = lerpColor(leftColor, rightColor, t);
 
-        graphics.drawSpecial(bufferSource -> {
-            VertexConsumer vc = bufferSource.getBuffer(RenderType.gui());
-            int count = perimeter.size();
-            for (int i = 0; i < count; i++) {
-                float[] p1 = perimeter.get(i);
-                float[] p2 = perimeter.get((i + 1) % count);
-                emitGradientVertex(vc, matrix, cx, cy, x, w, leftColor, rightColor, midCol);
-                emitGradientVertex(vc, matrix, p2[0], p2[1], x, w, leftColor, rightColor, null);
-                emitGradientVertex(vc, matrix, p1[0], p1[1], x, w, leftColor, rightColor, null);
-                emitGradientVertex(vc, matrix, p1[0], p1[1], x, w, leftColor, rightColor, null);
+            float topY = y;
+            float botY = y + h;
+            float midX = sx + sw * 0.5f;
+
+            if (midX < x + r) {
+                float dx = (x + r) - midX;
+                float insetY = r - (float) Math.sqrt(Math.max(0.0f, r * r - dx * dx));
+                topY += insetY;
+                botY -= insetY;
             }
-        });
+            if (midX > x + w - r) {
+                float dx = midX - (x + w - r);
+                float insetY = r - (float) Math.sqrt(Math.max(0.0f, r * r - dx * dx));
+                topY += insetY;
+                botY -= insetY;
+            }
+            if (botY > topY) {
+                graphics.fillFloat(sx, topY, sw, botY - topY, col);
+            }
+        }
     }
 
-    private static void emitGradientVertex(VertexConsumer vc, Matrix4f matrix, float vx, float vy,
-                                           float rectX, float rectW, int leftColor, int rightColor, Integer overrideColor) {
-        int col = overrideColor != null ? overrideColor : lerpColor(leftColor, rightColor, (vx - rectX) / Math.max(1.0f, rectW));
-        float a = ((col >>> 24) & 0xFF) / 255.0f;
-        float red = ((col >> 16) & 0xFF) / 255.0f;
-        float green = ((col >> 8) & 0xFF) / 255.0f;
-        float blue = (col & 0xFF) / 255.0f;
-        vc.addVertex(matrix, vx, vy, 0.0f).setColor(red, green, blue, a);
-    }
-
-    private static void drawRoundedOutline(GuiGraphics graphics, Matrix4f matrix, float x, float y, float w, float h,
+    private static void drawRoundedOutline(GuiContext graphics, float x, float y, float w, float h,
                                            float radius, float thickness, int color) {
         if (w <= 0.0f || h <= 0.0f || thickness <= 0.0f || ((color >>> 24) & 0xFF) == 0) return;
         float outerR = Math.min(radius, Math.min(w, h) / 2.0f);
         float innerR = Math.max(0.0f, outerR - thickness);
 
-        float a = ((color >>> 24) & 0xFF) / 255.0f;
-        float red = ((color >> 16) & 0xFF) / 255.0f;
-        float green = ((color >> 8) & 0xFF) / 255.0f;
-        float blue = (color & 0xFF) / 255.0f;
+        // Straight vertical side borders
+        if (h - 2.0f * outerR > 0.0f) {
+            graphics.fillFloat(x, y + outerR, thickness, h - 2.0f * outerR, color);
+            graphics.fillFloat(x + w - thickness, y + outerR, thickness, h - 2.0f * outerR, color);
+        }
 
-        int segs = 8;
-        List<float[]> ring = new ArrayList<>((segs + 1) * 4);
-        collectRingCorner(ring, x + w - outerR, y + outerR, outerR, innerR, -Math.PI / 2.0, 0.0, segs);
-        collectRingCorner(ring, x + w - outerR, y + h - outerR, outerR, innerR, 0.0, Math.PI / 2.0, segs);
-        collectRingCorner(ring, x + outerR, y + h - outerR, outerR, innerR, Math.PI / 2.0, Math.PI, segs);
-        collectRingCorner(ring, x + outerR, y + outerR, outerR, innerR, Math.PI, Math.PI * 1.5, segs);
+        // Top & bottom rounded ring scanlines
+        float step = 0.5f;
+        for (float dy = 0.0f; dy < outerR; dy += step) {
+            float stripH = Math.min(step, outerR - dy);
+            float distOut = outerR - (dy + stripH * 0.5f);
+            float chordOut = (float) Math.sqrt(Math.max(0.0f, outerR * outerR - distOut * distOut));
+            float insetOut = outerR - chordOut;
 
-        graphics.drawSpecial(bufferSource -> {
-            VertexConsumer vc = bufferSource.getBuffer(RenderType.gui());
-            int count = ring.size();
-            for (int i = 0; i < count; i++) {
-                float[] cur = ring.get(i);
-                float[] next = ring.get((i + 1) % count);
-                // Native QUAD: (outer_cur, inner_cur, inner_next, outer_next)
-                vc.addVertex(matrix, cur[0], cur[1], 0.0f).setColor(red, green, blue, a);
-                vc.addVertex(matrix, cur[2], cur[3], 0.0f).setColor(red, green, blue, a);
-                vc.addVertex(matrix, next[2], next[3], 0.0f).setColor(red, green, blue, a);
-                vc.addVertex(matrix, next[0], next[1], 0.0f).setColor(red, green, blue, a);
+            if (dy < thickness) {
+                float fullW = w - 2.0f * insetOut;
+                if (fullW > 0.0f) {
+                    graphics.fillFloat(x + insetOut, y + dy, fullW, stripH, color);
+                    graphics.fillFloat(x + insetOut, y + h - dy - stripH, fullW, stripH, color);
+                }
+            } else {
+                float distIn = Math.max(0.0f, innerR - (dy - thickness + stripH * 0.5f));
+                float chordIn = innerR > 0.0f ? (float) Math.sqrt(Math.max(0.0f, innerR * innerR - distIn * distIn)) : 0.0f;
+                float insetIn = outerR - chordIn;
+                float segW = Math.max(thickness * 0.65f, insetIn - insetOut);
+                if (segW > 0.0f) {
+                    graphics.fillFloat(x + insetOut, y + dy, segW, stripH, color);
+                    graphics.fillFloat(x + w - insetOut - segW, y + dy, segW, stripH, color);
+                    graphics.fillFloat(x + insetOut, y + h - dy - stripH, segW, stripH, color);
+                    graphics.fillFloat(x + w - insetOut - segW, y + h - dy - stripH, segW, stripH, color);
+                }
             }
-        });
-    }
-
-    private static void collectRingCorner(List<float[]> out, float cx, float cy, float rOut, float rIn,
-                                          double startAngle, double endAngle, int segs) {
-        for (int i = 0; i <= segs; i++) {
-            double ang = startAngle + (endAngle - startAngle) * ((double) i / segs);
-            float cos = (float) Math.cos(ang);
-            float sin = (float) Math.sin(ang);
-            out.add(new float[]{
-                    cx + cos * rOut, cy + sin * rOut,
-                    cx + cos * rIn, cy + sin * rIn
-            });
         }
-    }
-
-    private static void collectArcPoints(List<float[]> out, float cx, float cy, float r,
-                                         double startAngle, double endAngle, int segs) {
-        for (int i = 0; i <= segs; i++) {
-            double ang = startAngle + (endAngle - startAngle) * ((double) i / segs);
-            out.add(new float[]{
-                    cx + (float) Math.cos(ang) * r,
-                    cy + (float) Math.sin(ang) * r
-            });
-        }
-    }
-
-    private static void drawTexturedQuad(GuiGraphics graphics, Matrix4f matrix, ResourceLocation texture,
-                                         float x, float y, float w, float h,
-                                         float u0, float v0, float u1, float v1, int color) {
-        float a = ((color >>> 24) & 0xFF) / 255.0f;
-        float r = ((color >> 16) & 0xFF) / 255.0f;
-        float g = ((color >> 8) & 0xFF) / 255.0f;
-        float b = (color & 0xFF) / 255.0f;
-
-        graphics.drawSpecial(bufferSource -> {
-            VertexConsumer vc = bufferSource.getBuffer(RenderType.guiTextured(texture));
-            vc.addVertex(matrix, x, y + h, 0.0f).setUv(u0, v1).setColor(r, g, b, a);
-            vc.addVertex(matrix, x + w, y + h, 0.0f).setUv(u1, v1).setColor(r, g, b, a);
-            vc.addVertex(matrix, x + w, y, 0.0f).setUv(u1, v0).setColor(r, g, b, a);
-            vc.addVertex(matrix, x, y, 0.0f).setUv(u0, v0).setColor(r, g, b, a);
-        });
     }
 
     // Crisp vector icons matching Debuda's icon set
-    private static void drawDebudaLogoIcon(GuiGraphics graphics, Matrix4f matrix, float cx, float cy, float r, int color) {
-        drawDiamond(graphics, matrix, cx, cy, r, color);
-        drawDiamond(graphics, matrix, cx, cy, r * 0.45f, HUD_BG);
+    private static void drawDebudaLogoIcon(GuiContext graphics, float cx, float cy, float r, int color) {
+        drawDiamond(graphics, cx, cy, r, color);
+        drawDiamond(graphics, cx, cy, r * 0.45f, HUD_BG);
     }
 
-    private static void drawDiamond(GuiGraphics graphics, Matrix4f matrix, float cx, float cy, float r, int color) {
-        float a = ((color >>> 24) & 0xFF) / 255.0f;
-        float red = ((color >> 16) & 0xFF) / 255.0f;
-        float green = ((color >> 8) & 0xFF) / 255.0f;
-        float blue = (color & 0xFF) / 255.0f;
-
-        graphics.drawSpecial(bufferSource -> {
-            VertexConsumer vc = bufferSource.getBuffer(RenderType.gui());
-            vc.addVertex(matrix, cx, cy - r, 0.0f).setColor(red, green, blue, a);
-            vc.addVertex(matrix, cx - r, cy, 0.0f).setColor(red, green, blue, a);
-            vc.addVertex(matrix, cx, cy + r, 0.0f).setColor(red, green, blue, a);
-            vc.addVertex(matrix, cx + r, cy, 0.0f).setColor(red, green, blue, a);
-        });
+    private static void drawDiamond(GuiContext graphics, float cx, float cy, float r, int color) {
+        if (r <= 0.1f || ((color >>> 24) & 0xFF) == 0) return;
+        float step = 0.5f;
+        for (float dy = -r; dy < r; dy += step) {
+            float stripH = Math.min(step, r - dy);
+            float midY = dy + stripH * 0.5f;
+            float halfW = r - Math.abs(midY);
+            if (halfW > 0.0f) {
+                graphics.fillFloat(cx - halfW, cy + dy, halfW * 2.0f, stripH, color);
+            }
+        }
     }
 
-    private static void drawShieldIcon(GuiGraphics graphics, Matrix4f matrix, float cx, float cy, float r, int color) {
-        drawRoundedRect(graphics, matrix, cx - r * 0.75f, cy - r * 0.85f, r * 1.5f, r * 1.15f, 1.0f, color);
-        drawDiamond(graphics, matrix, cx, cy + r * 0.35f, r * 0.65f, color);
+    private static void drawShieldIcon(GuiContext graphics, float cx, float cy, float r, int color) {
+        drawRoundedRect(graphics, cx - r * 0.75f, cy - r * 0.85f, r * 1.5f, r * 1.15f, 1.0f, color);
+        drawDiamond(graphics, cx, cy + r * 0.35f, r * 0.65f, color);
     }
 
-    private static void drawGlobeIcon(GuiGraphics graphics, Matrix4f matrix, float cx, float cy, float r, int color) {
-        drawRoundedOutline(graphics, matrix, cx - r, cy - r, r * 2.0f, r * 2.0f, r, 0.85f, color);
-        drawRect(graphics, matrix, cx - r * 0.85f, cy - 0.35f, r * 1.7f, 0.7f, color);
-        drawRect(graphics, matrix, cx - 0.35f, cy - r * 0.85f, 0.7f, r * 1.7f, color);
+    private static void drawGlobeIcon(GuiContext graphics, float cx, float cy, float r, int color) {
+        drawRoundedOutline(graphics, cx - r, cy - r, r * 2.0f, r * 2.0f, r, 0.85f, color);
+        drawRect(graphics, cx - r * 0.85f, cy - 0.35f, r * 1.7f, 0.7f, color);
+        drawRect(graphics, cx - 0.35f, cy - r * 0.85f, 0.7f, r * 1.7f, color);
     }
 
-    private static void drawRunnerIcon(GuiGraphics graphics, Matrix4f matrix, float cx, float cy, float r, int color) {
-        drawRoundedRect(graphics, matrix, cx - 0.5f, cy - r, 1.8f, 1.8f, 0.9f, color);
-        drawRect(graphics, matrix, cx - 1.2f, cy - r * 0.35f, 2.2f, r * 0.85f, color);
-        drawRect(graphics, matrix, cx - 2.2f, cy + r * 0.35f, 1.8f, 0.9f, color);
-        drawRect(graphics, matrix, cx + 0.6f, cy + r * 0.45f, 1.8f, 0.9f, color);
+    private static void drawRunnerIcon(GuiContext graphics, float cx, float cy, float r, int color) {
+        drawRoundedRect(graphics, cx - 0.5f, cy - r, 1.8f, 1.8f, 0.9f, color);
+        drawRect(graphics, cx - 1.2f, cy - r * 0.35f, 2.2f, r * 0.85f, color);
+        drawRect(graphics, cx - 2.2f, cy + r * 0.35f, 1.8f, 0.9f, color);
+        drawRect(graphics, cx + 0.6f, cy + r * 0.45f, 1.8f, 0.9f, color);
     }
 
-    private static void drawStopwatchIcon(GuiGraphics graphics, Matrix4f matrix, float cx, float cy, float r, int color) {
-        drawRect(graphics, matrix, cx - 1.0f, cy - r - 1.1f, 2.0f, 0.9f, color);
-        drawRoundedOutline(graphics, matrix, cx - r, cy - r + 0.3f, r * 2.0f, r * 2.0f, r, 0.85f, color);
-        drawRect(graphics, matrix, cx - 0.35f, cy - r * 0.45f, 0.7f, r * 0.65f, color);
-        drawRect(graphics, matrix, cx - 0.35f, cy + 0.1f, r * 0.55f, 0.7f, color);
+    private static void drawStopwatchIcon(GuiContext graphics, float cx, float cy, float r, int color) {
+        drawRect(graphics, cx - 1.0f, cy - r - 1.1f, 2.0f, 0.9f, color);
+        drawRoundedOutline(graphics, cx - r, cy - r + 0.3f, r * 2.0f, r * 2.0f, r, 0.85f, color);
+        drawRect(graphics, cx - 0.35f, cy - r * 0.45f, 0.7f, r * 0.65f, color);
+        drawRect(graphics, cx - 0.35f, cy + 0.1f, r * 0.55f, 0.7f, color);
     }
 
-    private static void drawKeyboardIcon(GuiGraphics graphics, Matrix4f matrix, float cx, float cy, float r, int color) {
-        drawRoundedOutline(graphics, matrix, cx - r, cy - r * 0.7f, r * 2.0f, r * 1.4f, 1.0f, 0.8f, color);
-        drawRect(graphics, matrix, cx - r * 0.55f, cy - 0.8f, 0.9f, 0.8f, color);
-        drawRect(graphics, matrix, cx - 0.45f, cy - 0.8f, 0.9f, 0.8f, color);
-        drawRect(graphics, matrix, cx + r * 0.35f, cy - 0.8f, 0.9f, 0.8f, color);
-        drawRect(graphics, matrix, cx - r * 0.45f, cy + 0.5f, r * 0.9f, 0.7f, color);
+    private static void drawKeyboardIcon(GuiContext graphics, float cx, float cy, float r, int color) {
+        drawRoundedOutline(graphics, cx - r, cy - r * 0.7f, r * 2.0f, r * 1.4f, 1.0f, 0.8f, color);
+        drawRect(graphics, cx - r * 0.55f, cy - 0.8f, 0.9f, 0.8f, color);
+        drawRect(graphics, cx - 0.45f, cy - 0.8f, 0.9f, 0.8f, color);
+        drawRect(graphics, cx + r * 0.35f, cy - 0.8f, 0.9f, 0.8f, color);
+        drawRect(graphics, cx - r * 0.45f, cy + 0.5f, r * 0.9f, 0.7f, color);
     }
 
-    private static void drawPotionBottleIcon(GuiGraphics graphics, Matrix4f matrix, float cx, float cy, float r, int color) {
-        drawRect(graphics, matrix, cx - 1.0f, cy - r, 2.0f, 1.2f, color);
-        drawRoundedRect(graphics, matrix, cx - r * 0.7f, cy - r * 0.45f, r * 1.4f, r * 1.45f, 1.8f, color);
+    private static void drawPotionBottleIcon(GuiContext graphics, float cx, float cy, float r, int color) {
+        drawRect(graphics, cx - 1.0f, cy - r, 2.0f, 1.2f, color);
+        drawRoundedRect(graphics, cx - r * 0.7f, cy - r * 0.45f, r * 1.4f, r * 1.45f, 1.8f, color);
     }
 
-    private static void drawBellIcon(GuiGraphics graphics, Matrix4f matrix, float cx, float cy, float r, int color) {
-        drawRoundedRect(graphics, matrix, cx - r * 0.65f, cy - r * 0.75f, r * 1.3f, r * 1.2f, 1.6f, color);
-        drawRect(graphics, matrix, cx - r * 0.85f, cy + r * 0.35f, r * 1.7f, 0.85f, color);
-        drawRect(graphics, matrix, cx - 0.7f, cy + r * 0.65f, 1.4f, 0.8f, color);
+    private static void drawBellIcon(GuiContext graphics, float cx, float cy, float r, int color) {
+        drawRoundedRect(graphics, cx - r * 0.65f, cy - r * 0.75f, r * 1.3f, r * 1.2f, 1.6f, color);
+        drawRect(graphics, cx - r * 0.85f, cy + r * 0.35f, r * 1.7f, 0.85f, color);
+        drawRect(graphics, cx - 0.7f, cy + r * 0.65f, 1.4f, 0.8f, color);
     }
 
-    private static void drawPulseHeartIcon(GuiGraphics graphics, Matrix4f matrix, float cx, float cy, float r, int color) {
-        drawDiamond(graphics, matrix, cx, cy, r, color);
+    private static void drawPulseHeartIcon(GuiContext graphics, float cx, float cy, float r, int color) {
+        drawDiamond(graphics, cx, cy, r, color);
     }
 
     private static final class ToastNotification {
