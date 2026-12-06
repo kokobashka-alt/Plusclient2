@@ -631,7 +631,7 @@ public class CrystalAura extends Module {
          if (this.rotationHoldTicks > 6) {
             this.clearRotation();
          }
-         debugStatusText = "SEARCHING";
+         debugStatusText = hasCrystal ? "SEARCHING" : "NO_CRYSTALS";
 
       } finally {
          STAT_SEARCH.recordSince(searchTimer);
@@ -712,8 +712,10 @@ public class CrystalAura extends Module {
                return;
             }
 
-            int crystalSlot = this.findItemInHotbar(player.getInventory(), Items.END_CRYSTAL);
-            if (crystalSlot < 0) {
+            // Кристаллы берём откуда есть: из текущего слота, из offhand или из хотбара (со свапом слота)
+            InteractionHand crystalHand = this.resolveItemHand(player, Items.END_CRYSTAL);
+            int crystalSlot = crystalHand == null ? this.findItemInHotbar(player.getInventory(), Items.END_CRYSTAL) : -1;
+            if (crystalHand == null && crystalSlot < 0) {
                return;
             }
 
@@ -723,10 +725,13 @@ public class CrystalAura extends Module {
                return;
             }
 
-            this.swapToHotbarSlot(player, crystalSlot);
-            InteractionResult result = mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit);
+            InteractionHand crystalPlaceHand = crystalHand != null ? crystalHand : InteractionHand.MAIN_HAND;
+            if (crystalHand == null) {
+               this.swapToHotbarSlot(player, crystalSlot);
+            }
+            InteractionResult result = mc.gameMode.useItemOn(player, crystalPlaceHand, hit);
             if (result.consumesAction()) {
-               player.swing(InteractionHand.MAIN_HAND);
+               player.swing(crystalPlaceHand);
                this.pendingCrystalPlaces.put(basePos, player.tickCount);
                this.lastPlaceTick = player.tickCount;
                this.addRenderMarker(basePos.above(), RenderKind.CRYSTAL);
@@ -747,8 +752,9 @@ public class CrystalAura extends Module {
                return;
             }
 
-            int obsiSlot = this.findItemInHotbar(player.getInventory(), Items.OBSIDIAN);
-            if (obsiSlot < 0) {
+            InteractionHand obsiHand = this.resolveItemHand(player, Items.OBSIDIAN);
+            int obsiSlot = obsiHand == null ? this.findItemInHotbar(player.getInventory(), Items.OBSIDIAN) : -1;
+            if (obsiHand == null && obsiSlot < 0) {
                return;
             }
 
@@ -758,10 +764,13 @@ public class CrystalAura extends Module {
                return;
             }
 
-            this.swapToHotbarSlot(player, obsiSlot);
-            InteractionResult result = mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit);
+            InteractionHand obsiPlaceHand = obsiHand != null ? obsiHand : InteractionHand.MAIN_HAND;
+            if (obsiHand == null) {
+               this.swapToHotbarSlot(player, obsiSlot);
+            }
+            InteractionResult result = mc.gameMode.useItemOn(player, obsiPlaceHand, hit);
             if (result.consumesAction()) {
-               player.swing(InteractionHand.MAIN_HAND);
+               player.swing(obsiPlaceHand);
                this.pendingObsidianPlaces.put(obsiPos, player.tickCount);
                this.lastObsidianTick = player.tickCount;
                this.addRenderMarker(obsiPos, RenderKind.OBSIDIAN);
@@ -1826,6 +1835,17 @@ public class CrystalAura extends Module {
          }
       }
       return -1;
+   }
+
+   /** Рука, в которой уже лежит предмет (текущий слот или offhand), либо null, если его нужно брать из хотбара. */
+   private InteractionHand resolveItemHand(LocalPlayer player, net.minecraft.world.item.Item item) {
+      if (player.getMainHandItem().is(item)) {
+         return InteractionHand.MAIN_HAND;
+      }
+      if (player.getOffhandItem().is(item)) {
+         return InteractionHand.OFF_HAND;
+      }
+      return null;
    }
 
    private boolean hasCrystalInHotbar(LocalPlayer player) {
